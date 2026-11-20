@@ -4,6 +4,7 @@
 //!   claude-window --libre C        exit 0 if color C is free, 1 if taken
 //!   claude-window --couleur C      C if it is free (else the first free one)
 //!   claude-window --reprendre ID   open conversation ID directly, without the menu
+//!   claude-window --dossier DIR    new conversation in DIR, without the menu (asks its title)
 //!   claude-window --reprise        at login: reopen every window a crash or a shutdown closed
 //!
 //! The color is reserved in $XDG_RUNTIME_DIR/claude-couleurs/<color> (our pid, which
@@ -46,18 +47,24 @@ fn copy_binary(src: &Path, dest: &Path) -> io::Result<()> {
 
 fn reopen(paths: &Paths) {
     let Ok(me) = env::current_exe() else { return };
-    for (color, session, state) in recorded_windows(paths) {
-        if color_taken(paths, &color) {
+    for w in recorded_windows(paths) {
+        if color_taken(paths, &w.color) {
             continue; // still open
         }
-        forget_window(paths, &color);
-        if index::session_file(paths, &session).is_none() {
+        forget_window(paths, &w.color);
+        if index::session_file(paths, &w.session).is_none() {
             continue; // conversation never started or deleted
         }
-        log_line(paths, &format!("reprise après coupure : {session} ({color}, {state})"));
-        let _ = detach(Command::new(&me).args(["--couleur", &color, "--reprendre", &session]))
-            .env("CLAUDE_REPRISE_ETAT", &state)
-            .spawn();
+        log_line(paths, &format!("reprise après coupure : {} ({}, {})", w.session, w.color, w.state));
+        let mut cmd = Command::new(&me);
+        cmd.args(["--couleur", &w.color, "--reprendre", &w.session]).env("CLAUDE_REPRISE_ETAT", &w.state);
+        if let Some(place) = &w.place {
+            cmd.env("CLAUDE_REPRISE_PLACE", place.to_string());
+        }
+        if let Some(draft) = &w.draft {
+            cmd.env("CLAUDE_REPRISE_BROUILLON", draft);
+        }
+        let _ = detach(&mut cmd).spawn();
     }
 }
 
@@ -65,7 +72,7 @@ fn main() {
     let paths = Paths::new();
     let _ = fs::create_dir_all(&paths.run);
     let args: Vec<String> = env::args().skip(1).collect();
-    let (mut wanted, mut resume) = (None, None);
+    let (mut wanted, mut resume, mut folder) = (None, None, None);
     let mut i = 0;
     while i < args.len() {
         let value = args.get(i + 1).cloned();
@@ -73,6 +80,7 @@ fn main() {
             "--libre" => exit(if color_taken(&paths, value.as_deref().unwrap_or("")) { 1 } else { 0 }),
             "--couleur" => wanted = value,
             "--reprendre" => resume = value,
+            "--dossier" => folder = value,
             "--reprise" => {
                 reopen(&paths);
                 exit(0);
@@ -105,7 +113,7 @@ fn main() {
             .arg(paths.icons.join("claude-code.png"))
             .arg("Claude Code")
             .arg(format!(
-                "Toutes les couleurs sont déjà prises ({} fenêtres Claude ouvertes). Ferme-en une pour en ouvrir une autre.",
+                "Plus aucune place libre ({} fenêtres Claude ouvertes, contours compris). Ferme-en une pour en ouvrir une autre.",
                 colors.len()
             ))
             .status();
@@ -128,16 +136,26 @@ fn main() {
         Some(id) => cmd.env("CLAUDE_RESUME_SID", id),
         None => cmd.env_remove("CLAUDE_RESUME_SID"),
     };
+    match &folder {
+        Some(dir) => cmd.env("CLAUDE_NEW_DIR", dir),
+        None => cmd.env_remove("CLAUDE_NEW_DIR"),
+    };
     let style = paths.conf.join(format!("style-{name}.qss"));
     let icon = paths.icons.join(format!("claude-code-{name}.png"));
     cmd.arg("--separate")
         .arg(format!("-stylesheet={}", style.display()))
         .args(["--desktopfile", &format!("claude-code-{name}")])
         .args(["--hide-toolbars", "--show-tabbar", "--notransparency"])
+        .args(["-p", "ColorScheme=ClaudeOLED"])
+        .args(["-p", "TerminalMargin=8"]) // same gap on every side, whatever the window size
+        // the tallest lowercase of the fonts compared; its own line height is already ~2 px
+        // more than Hack's above and below each line
+        .args(["-p", "Font=JetBrains Mono,10.5,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"])
         .args(["-p", "ScrollBarPosition=2", "-p", "UseCustomCursorColor=true"])
         .args(["-p", &format!("CustomCursorColor={}", hex(rgb))])
         .args(["-p", "LocalTabTitleFormat=%w", "-p", "RemoteTabTitleFormat=%w"])
         .args(["-p", "DimWhenInactive=true", "-p", "DimmValue=40"])
+        .args(["-p", "KeyBindings=claude"]) // Ctrl+Z undoes, see konsole/claude.keytab
         .args(["-p", &format!("Icon={}", icon.display())])
         .arg("--workdir")
         .arg(&paths.home)

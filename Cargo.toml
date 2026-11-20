@@ -1,7 +1,6 @@
 [package]
 name = "claude-launcher"
 version = "0.2.0"
-license = "MIT"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +8,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 libc = "0.2"
 rustyline = { version = "19", default-features = false }
+dbus = "0.9"
 
 [profile.release]
 opt-level = 3

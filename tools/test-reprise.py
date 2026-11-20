@@ -11,6 +11,7 @@ T = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="test-reprise-
 SID = "33333333-3333-4333-8333-333333333333"
 HOME, RUN, STATE = f"{T}/home", f"{T}/run", f"{T}/state"
 REC = f"{STATE}/claude-window/fenetres"
+PLACE = '{"desktops":["d3"],"full":false,"h":400.0,"maxh":false,"maxv":false,"w":700.0,"x":100.0,"y":120.0}'
 failures = 0
 
 
@@ -40,6 +41,7 @@ def setup():
     fake = f"{T}/fake"
     write(f"{fake}/claude", f"""#!/bin/bash
 env | grep -E '^CLAUDE_(REPRISE|FRAME)' | sort > {T}/claude-env.txt
+printf '%s\n' "$@" > {T}/claude-args.txt
 trap 'echo hup >> {T}/claude-signal.txt; exit 129' HUP
 case "$(cat {T}/mode)" in
   exit) sleep 0.5; exit 0 ;;
@@ -53,7 +55,7 @@ case "$*" in *isShuttingDown*) cat {T}/arret ;; *GetActive*) echo false ;; esac
     write(f"{fake}/loginctl", "#!/bin/bash\necho LockedHint=no\n", 0o755)
     write(f"{fake}/notify-send", f"#!/bin/bash\necho \"$*\" >> {T}/notif.txt\n", 0o755)
     write(f"{fake}/konsole", f"""#!/bin/bash
-echo "$CLAUDE_FRAME_COLOR $CLAUDE_RESUME_SID ${{CLAUDE_REPRISE_ETAT:--}}" >> {T}/konsole.txt
+echo "$CLAUDE_FRAME_COLOR $CLAUDE_RESUME_SID ${{CLAUDE_REPRISE_ETAT:--}}${{CLAUDE_REPRISE_PLACE:+ placée}}${{CLAUDE_REPRISE_BROUILLON:+ brouillon}}" >> {T}/konsole.txt
 """, 0o755)
 
 
@@ -68,6 +70,13 @@ def env(**extra):
 def record(color="essai1"):
     try:
         return open(f"{REC}/{color}").read().split("\n")[:2]
+    except OSError:
+        return None
+
+
+def place(color="essai1"):
+    try:
+        return (open(f"{REC}/{color}").read().split("\n") + [""] * 3)[2]
     except OSError:
         return None
 
@@ -92,6 +101,8 @@ def launcher(mode, shutting_down="false", close_after=None, kill_after=None, **e
                 pass
         if seen is None and record():
             seen = record()
+        if place():
+            launcher.place = place()
         if close_after and time.time() - start > close_after:
             os.close(fd)  # Konsole closes the window: the terminal hangs up
             close_after, fd = None, os.open("/dev/null", os.O_RDONLY)
@@ -124,11 +135,16 @@ os.makedirs(f"{RUN}/claude-couleurs", exist_ok=True)
 # hook
 write(f"{RUN}/claude-couleurs/essai1.session", SID)
 hook("travail", {})
+report("hook : ne recrée pas une fenêtre qui n'est plus enregistrée", record() is None)
+os.unlink(f"{RUN}/claude-couleurs/essai1.etat")  # the launcher clears it when it starts
+write(f"{REC}/essai1", f"{SID}\n\n{PLACE}\n")  # as the launcher writes it
+hook("travail", {})
 report("hook : travail enregistré", record() == [SID, "travail"], str(record()))
 hook("fini", {"last_assistant_message": "C'est fait."})
 report("hook : réponse finie", record() == [SID, "fini"], str(record()))
 hook("attente", {"message": "Claude needs your permission to use Bash"})
 report("hook : demande d'autorisation", record() == [SID, "attente"], str(record()))
+report("hook : la place de la fenêtre est gardée", place() == PLACE, str(place()))
 os.unlink(f"{REC}/essai1")
 hook("travail", {}, reprise=False)
 hook("fini", {}, reprise=False)
@@ -154,22 +170,33 @@ time.sleep(0.3)
 report("plantage (launcher tué) → gardé", record() == [SID, ""], str(record()))
 subprocess.run(["pkill", "-f", f"{T}/fake/claude"])
 
-code, seen = launcher("exit", CLAUDE_REPRISE_ETAT="travail")
+os.unlink(f"{REC}/essai1")  # claude-window --reprise forgets it before reopening
+launcher.place = None
+code, seen = launcher("exit", CLAUDE_REPRISE_ETAT="travail", CLAUDE_REPRISE_PLACE=PLACE)
 report("fenêtre rouverte garde l'état d'avant", seen == [SID, "travail"], str(seen))
+report("fenêtre rouverte garde sa place tout de suite", launcher.place == PLACE, str(launcher.place))
+
+os.unlink(f"{REC}/essai1") if os.path.exists(f"{REC}/essai1") else None
+code, seen = launcher("wait", close_after=1.0, CLAUDE_REPRISE_BROUILLON="à envoyer après le redémarrage")
+args = open(f"{T}/claude-args.txt").read().split("\n")
+report("brouillon remis dans la case (--prefill), pas envoyé",
+       "--prefill" in args and args[args.index("--prefill") + 1] == "à envoyer après le redémarrage", str(args[:4]))
+report("fenêtre fermée à la main → brouillon oublié aussi", not os.path.exists(f"{REC}/brouillons/essai1"))
 
 # reopening at login
 for color, state in [("essai1", "travail"), ("essai2", "fini"), ("essai3", ""), ("essai4", "attente")]:
-    write(f"{REC}/{color}", f"{SID}\n{state}\n")
+    write(f"{REC}/{color}", f"{SID}\n{state}\n" + (f"{PLACE}\n" if color == "essai1" else ""))
+write(f"{REC}/brouillons/essai2", f"{SID}\nmon texte pas envoyé")
 write(f"{REC}/essai5", f"{SID}\nattente\n")
 dummy = subprocess.Popen(["bash", "-c", "sleep 5; true", "--desktopfile", "claude-code-essai5", "x"])
 write(f"{REC}/essai6", "44444444-0000-4000-8000-000000000000\ntravail\n")
 subprocess.run([f"{BIN}/claude-window", "--reprise"], env=env())
 time.sleep(1.5)
 opened = sorted(open(f"{T}/konsole.txt").read().split("\n")[:-1]) if os.path.exists(f"{T}/konsole.txt") else []
-expected = sorted([f"essai1 {SID} travail", f"essai2 {SID} fini", f"essai3 {SID} -", f"essai4 {SID} attente"])
-report("connexion : rouvre toutes les fenêtres, quel que soit leur état", opened == expected, str(opened))
+expected = sorted([f"essai1 {SID} travail placée", f"essai2 {SID} fini brouillon", f"essai3 {SID} -", f"essai4 {SID} attente"])
+report("connexion : rouvre toutes les fenêtres, avec leur place", opened == expected, str(opened))
 report("connexion : ignore conversation supprimée et fenêtre encore ouverte",
-       sorted(os.listdir(REC)) == ["essai5"], str(sorted(os.listdir(REC))))
+       sorted(f for f in os.listdir(REC) if not f.startswith(".") and f != "brouillons") == ["essai5"], str(sorted(os.listdir(REC))))
 dummy.kill(); dummy.wait()
 
 time.sleep(0.3)

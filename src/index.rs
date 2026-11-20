@@ -238,6 +238,8 @@ pub struct Session {
     pub file: PathBuf,
     pub mtime: i64,
     pub title: String,
+    /// longer description from Haiku, shown in the menu preview
+    pub subtitle: Option<String>,
     pub meta: Meta,
 }
 
@@ -253,15 +255,18 @@ fn load_session(paths: &Paths, file: &Path) -> Option<Session> {
         return None;
     }
     let mtime = fs::metadata(file).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let short = crate::titles::stored(paths, &id).unwrap_or_default();
+    let subtitle = Some(short.sous_titre).filter(|s| !s.is_empty());
     let title = meta
         .custom
         .clone()
+        .or_else(|| Some(short.titre).filter(|t| !t.is_empty()))
         .or_else(|| meta.ai.clone())
         .or_else(|| meta.summary.clone())
         .or_else(|| first_line(&meta.first))
         .or_else(|| first_line(&meta.last))
         .unwrap_or_else(|| "(sans titre)".into());
-    Some(Session { id, file: file.to_path_buf(), mtime, title, meta })
+    Some(Session { id, file: file.to_path_buf(), mtime, title, subtitle, meta })
 }
 
 /// Every titled conversation, most recent first.
@@ -286,6 +291,32 @@ pub fn session_file(paths: &Paths, id: &str) -> Option<PathBuf> {
         .flatten()
         .map(|project| project.path().join(format!("{id}.jsonl")))
         .find(|p| p.exists())
+}
+
+/// Same record as Claude's /rename, so its own /resume shows the name too. Claude rereads
+/// the end of the file before rewriting its title, so an open conversation keeps it.
+/// The date is put back: renaming isn't activity, the conversation stays where it was in
+/// the menu (unless it is open, Claude may be writing to it).
+pub fn rename(paths: &Paths, id: &str, name: &str, open: bool) -> bool {
+    let name: String = one_line(name).chars().take(200).collect();
+    let Some(file) = session_file(paths, id) else { return false };
+    if name.is_empty() {
+        return false;
+    }
+    let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&file) else { return false };
+    let Ok(before) = f.metadata() else { return false };
+    let mut last = [0u8; 1];
+    let ends_line = before.len() == 0
+        || (f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] == b'\n');
+    let rec = serde_json::json!({ "type": "custom-title", "customTitle": name, "sessionId": id });
+    let line = format!("{}{rec}\n", if ends_line { "" } else { "\n" });
+    if f.write_all(line.as_bytes()).is_err() {
+        return false;
+    }
+    if !open && let Ok(t) = before.modified() {
+        let _ = f.set_modified(t);
+    }
+    true
 }
 
 pub fn find_session(paths: &Paths, id: &str) -> Option<Session> {

@@ -5,13 +5,17 @@
 //!
 //! The windows have no KDE decoration: Konsole draws the black bar (colored title) and the
 //! thin frame through one style sheet per color.
+//!
+//! The contour-1… contour-50 places follow the colors in the file (added if missing): a
+//! window opened once every color is taken gets a dashed frame and its number on its
+//! tile.
 
-use claude_launcher::{BLACK, Paths, Rgb, WHITE, hex, mix, palette, var_dir};
+use claude_launcher::{BLACK, CONTOUR, Paths, Rgb, WHITE, contour_number, hex, mix, palette, var_dir};
 use serde_json::json;
 use std::fs;
 use std::process::{Command, Stdio};
 
-const DEFAULT_COLORS: [(&str, Rgb); 8] = [
+const DEFAULT_COLORS: [(&str, Rgb); 14] = [
     ("bleu", (59, 130, 246)),
     ("violet", (139, 92, 246)),
     ("orange", (217, 119, 87)),
@@ -20,21 +24,30 @@ const DEFAULT_COLORS: [(&str, Rgb); 8] = [
     ("cyan", (6, 182, 212)),
     ("jaune", (234, 179, 8)),
     ("rouge", (239, 68, 68)),
+    ("blanc", (229, 231, 235)),
+    ("marron", (160, 98, 45)),
+    ("lime", (163, 230, 53)),
+    ("fuchsia", (217, 70, 239)),
+    ("turquoise", (45, 212, 191)),
+    ("indigo", (129, 140, 248)),
 ];
 
 /// Frame width in logical pixels (×1.6 on this screen ≈ 3 px).
 const FRAME_PX: u32 = 2;
 
+const CONTOURS: u32 = 50;
+const CONTOUR_RGB: Rgb = (168, 85, 247);
+
 const STYLE: &str = "/* Fenêtre Claude {name} : barre noire + titre en couleur + cadre fin (généré) */
 QMainWindow, QTabWidget, QStackedWidget, QTabBar { background: #000000; }
-QTabBar::tab { background: #000000; color: {a}; font-weight: bold; padding: 0px 10px;
-               border: {px}px solid {a}; border-bottom: none; margin: 0px; }
+QTabBar::tab { background: #000000; color: {a}; font-weight: bold; padding: 0px 10px 8px 10px;
+               border: {px}px {trait} {a}; border-bottom: none; margin: 0px; }
 QTabBar::tab:!active { color: {i}; border-color: {i}; }
 QTabBar::close-button { image: none; width: 0px; height: 0px; }
 QTabBar { qproperty-iconSize: 0px 0px; }
 QTabWidget::right-corner, QTabWidget::left-corner { width: 0px; height: 0px; }
 QTabWidget QToolButton { width: 0px; max-width: 0px; min-width: 0px; padding: 0px; margin: 0px; border: none; }
-QSplitter { border: {px}px solid {a}; border-top: none; }
+QSplitter { border: {px}px {trait} {a}; border-top: none; }
 QSplitter:!active { border-color: {i}; }
 ";
 
@@ -270,6 +283,44 @@ fn tile_svg(c: Rgb) -> String {
     )
 }
 
+/// Tile of a contour window: its number where the character usually is.
+fn number_tile_svg(c: Rgb, n: u32) -> String {
+    let size = ICON_PX as f64 - 2.0 * TILE_MARGIN;
+    let font = if n > 9 { 130 } else { 170 };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{ICON_PX}" height="{ICON_PX}" viewBox="0 0 {ICON_PX} {ICON_PX}"><rect x="{TILE_MARGIN}" y="{TILE_MARGIN}" width="{size}" height="{size}" rx="{TILE_RADIUS}" fill="{}"/><text x="128" y="138" fill="{}" font-family="Noto Sans" font-weight="800" font-size="{font}" text-anchor="middle" dominant-baseline="central">{n}</text></svg>
+"##,
+        hex(c),
+        hex(TILE_INK)
+    )
+}
+
+fn svg_to_png(svg: &std::path::Path, png: &std::path::Path) -> bool {
+    Command::new("rsvg-convert")
+        .arg("-o")
+        .arg(png)
+        .arg(svg)
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The colors as written, then contour-1… contour-CONTOURS (each keeps its line if it has
+/// one). The file is rewritten only if that changes it.
+fn with_contours(paths: &Paths, colors: Vec<(String, Rgb)>) -> Vec<(String, Rgb)> {
+    let (contours, mut out): (Vec<_>, Vec<_>) = colors.into_iter().partition(|(n, _)| n.starts_with(CONTOUR));
+    for n in 1..=CONTOURS {
+        let name = format!("{CONTOUR}{n}");
+        let rgb = contours.iter().find(|(c, _)| *c == name).map_or(CONTOUR_RGB, |(_, rgb)| *rgb);
+        out.push((name, rgb));
+    }
+    let text: String = out.iter().map(|(n, c)| format!("{n} {},{},{}\n", c.0, c.1, c.2)).collect();
+    if fs::read_to_string(&paths.palette).ok().as_deref() != Some(text.as_str()) {
+        write(&paths.palette, text);
+    }
+    out
+}
+
 fn css_rgb(c: Rgb) -> String {
     format!("rgb({},{},{})", c.0, c.1, c.2)
 }
@@ -296,18 +347,19 @@ fn main() {
     let mut colors = palette(&paths);
     if colors.is_empty() {
         colors = DEFAULT_COLORS.iter().map(|(n, c)| (n.to_string(), *c)).collect();
-        let text: String = colors.iter().map(|(n, c)| format!("{n} {},{},{}\n", c.0, c.1, c.2)).collect();
-        write(&paths.palette, text);
     }
+    let colors = with_contours(&paths, colors);
     let rules_before = fs::read(config.join("kwinrulesrc")).unwrap_or_default();
 
     for (name, c) in &colors {
+        let number = contour_number(name);
         let inactive = mix(*c, BLACK, 0.25); // same hue, darker when the window isn't focused
         let style = STYLE
             .replace("{name}", name)
             .replace("{a}", &hex(*c))
             .replace("{i}", &hex(inactive))
-            .replace("{px}", &FRAME_PX.to_string());
+            .replace("{px}", &FRAME_PX.to_string())
+            .replace("{trait}", if number.is_some() { "dashed" } else { "solid" });
         write(&paths.conf.join(format!("style-{name}.qss")), style);
 
         let group = format!("claude-code-{name}");
@@ -316,6 +368,9 @@ fn main() {
         kwrite(&group, "wmclassmatch", Some("1"));
         kwrite(&group, "decorationpolicy", Some("none"));
         kwrite(&group, "decorationpolicyrule", Some("2"));
+        // shown in the middle of the panel by the org.glime.claudefenetres widget instead
+        kwrite(&group, "skiptaskbar", Some("true"));
+        kwrite(&group, "skiptaskbarrule", Some("2"));
         kwrite(&group, "decocolor", None);
         kwrite(&group, "decocolorrule", None);
 
@@ -337,18 +392,34 @@ fn main() {
         });
         write(&themes.join(format!("claude-{name}.json")), serde_json::to_string_pretty(&theme).unwrap_or_default() + "\n");
 
-        write(&paths.icons.join(format!("claude-code-{name}.svg")), mascot_svg(*c));
-        write(&paths.icons.join(format!("claude-code-{name}.png")), mascot_png(*c));
         let icon = paths.icons.join(format!("claude-code-{name}-tuile.png"));
-        write(&paths.icons.join(format!("claude-code-{name}-tuile.svg")), tile_svg(*c));
-        write(&icon, tile_png(*c));
+        match number {
+            // the number tile in Alt+Tab too: the same character for every contour says nothing
+            Some(n) => {
+                for file in [format!("claude-code-{name}"), format!("claude-code-{name}-tuile")] {
+                    let svg = paths.icons.join(format!("{file}.svg"));
+                    write(&svg, number_tile_svg(*c, n));
+                    let png = paths.icons.join(format!("{file}.png"));
+                    if !svg_to_png(&svg, &png) {
+                        write(&png, tile_png(*c));
+                    }
+                }
+            }
+            None => {
+                write(&paths.icons.join(format!("claude-code-{name}.svg")), mascot_svg(*c));
+                write(&paths.icons.join(format!("claude-code-{name}.png")), mascot_png(*c));
+                write(&paths.icons.join(format!("claude-code-{name}-tuile.svg")), tile_svg(*c));
+                write(&icon, tile_png(*c));
+            }
+        }
 
         // hidden entry: the taskbar shows its icon for this window
         write(
             &apps.join(format!("claude-code-{name}.desktop")),
             format!(
-                "[Desktop Entry]\nType=Application\nName=Claude Code\nComment=Fenêtre Claude Code ({name})\n\
+                "[Desktop Entry]\nType=Application\nName=Claude Code\nComment=Fenêtre Claude Code ({})\n\
                  Exec={}\nIcon={}\nNoDisplay=true\nTerminal=false\n",
+                name.replace('-', " "),
                 paths.bin.join("claude-window").display(),
                 icon.display()
             ),
@@ -363,10 +434,11 @@ fn main() {
     update_rule_order(&names);
 
     // Konsole settings for Claude windows only, through XDG_CONFIG_DIRS: they apply
-    // only where your own konsolerc doesn't set the key
+    // only where your own konsolerc doesn't set the key. sendText over D-Bus lets
+    // « ecran-noir --programmes » write into a Claude window while the session is locked.
     write(
         &paths.conf.join("defaults/konsolerc"),
-        "[TabBar]\nExpandTabWidth=true\nNewTabButton=false\nCloseTabButton=None\n",
+        "[KonsoleWindow]\nEnableSecuritySensitiveDBusAPI=true\n\n[TabBar]\nExpandTabWidth=true\nNewTabButton=false\nCloseTabButton=None\n",
     );
 
     if fs::read(config.join("kwinrulesrc")).unwrap_or_default() != rules_before {
