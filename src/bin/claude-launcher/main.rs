@@ -8,9 +8,11 @@ mod pty;
 
 use ask::{Prompter, expand};
 use claude_launcher::index::{self, Session};
+use claude_launcher::titles;
 use claude_launcher::{
-    BLACK, BOLD, GREY, NEW_ID, Paths, RESET, Rgb, WHITE, color_taken, detach, fg, focus, forget_window, frame_rgb, hex,
-    log_line, record_window,
+    BLACK, BOLD, GREY, NEW_ID, Paths, RESET, Rgb, WHITE, color_taken, contour_number, detach, fg, focus, forget_window, frame_rgb, hex,
+    input_box, konsole_screen, log_line, note_kwin_spot, placed_by_kwin, publish_windows, record_draft, record_place, record_window,
+    restore_place, same_position, show_check, to_free_quarter, window_of, window_place,
     menu, mix, open_windows, short_dir, which,
 };
 use serde_json::{Map, Value, json};
@@ -33,9 +35,14 @@ struct Ctx {
     selbg: Rgb,
     /// state a reopened window had before the crash, kept until something new happens
     resumed_state: String,
+    /// where that window was
+    resumed_place: Option<Value>,
+    /// and what was typed in it but not sent
+    resumed_draft: Option<String>,
 }
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
+static FIRST_MESSAGE: OnceLock<String> = OnceLock::new();
 
 fn ctx() -> &'static Ctx {
     CTX.get_or_init(|| {
@@ -47,6 +54,8 @@ fn ctx() -> &'static Ctx {
             light: mix(c, WHITE, 0.45),
             selbg: mix(c, BLACK, 0.75),
             resumed_state: env::var("CLAUDE_REPRISE_ETAT").unwrap_or_default(),
+            resumed_place: env::var("CLAUDE_REPRISE_PLACE").ok().and_then(|p| serde_json::from_str(&p).ok()),
+            resumed_draft: env::var("CLAUDE_REPRISE_BROUILLON").ok().filter(|d| !d.trim().is_empty()),
         }
     })
 }
@@ -59,9 +68,11 @@ fn log(msg: &str) {
 struct Bar {
     base: String,
     state: String,
+    /// « Opus 5.5 · high », from Claude's status line (claude-hook --ligne)
+    model: String,
 }
 
-static BAR: Mutex<Bar> = Mutex::new(Bar { base: String::new(), state: String::new() });
+static BAR: Mutex<Bar> = Mutex::new(Bar { base: String::new(), state: String::new(), model: String::new() });
 
 fn update_bar(base: Option<&str>, state: Option<&str>) {
     let c = ctx();
@@ -75,6 +86,10 @@ fn update_bar(base: Option<&str>, state: Option<&str>) {
     }
     if let Some(s) = state {
         bar.state = s.to_string();
+        state_stripe(s);
+    }
+    if !c.color.is_empty() {
+        publish_windows(&c.paths);
     }
     let icon = match bar.state.as_str() {
         "travail" => "⏳ ",
@@ -82,10 +97,12 @@ fn update_bar(base: Option<&str>, state: Option<&str>) {
         "attente" => "❗ ",
         _ => "",
     };
-    let title: String = format!("{icon}{}", bar.base)
+    let model = if bar.model.is_empty() { String::new() } else { format!("{} │ ", bar.model) };
+    let tail = if icon.is_empty() { String::new() } else { format!(" {}", icon.trim_end()) }; // state on both sides
+    let title: String = format!("{icon}{model}{}{tail}", bar.base)
         .chars()
         .map(|ch| if ch < ' ' || ch == '\x7f' { ' ' } else { ch })
-        .take(80)
+        .take(110)
         .collect();
     let mut out = io::stdout().lock();
     let _ = write!(out, "\x1b]2;{title}\x07");
@@ -103,10 +120,11 @@ fn color_of(sid: &str) -> Option<String> {
 }
 
 /// The first color a conversation got is kept, even when it later opens elsewhere
-/// because that color was taken.
+/// because that color was taken. A contour is never kept: reopened later, the
+/// conversation gets a real color.
 fn remember_color(sid: &str) {
     let c = ctx();
-    if c.color.is_empty() {
+    if c.color.is_empty() || contour_number(&c.color).is_some() {
         return;
     }
     let mut data: Map<String, Value> = match fs::read(&c.paths.color_map) {
@@ -131,7 +149,14 @@ fn mark_session(sid: &str) {
     let c = ctx();
     if !c.color.is_empty() {
         let _ = fs::write(c.paths.run_file(&c.color, ".session"), sid);
+        show_check(&c.paths, &c.color, sid);
         record_window(&c.paths, &c.color, sid, &c.resumed_state);
+        if let Some(place) = &c.resumed_place {
+            record_place(&c.paths, &c.color, place);
+        }
+        if let Some(draft) = &c.resumed_draft {
+            record_draft(&c.paths, &c.color, sid, draft);
+        }
     }
 }
 
@@ -168,7 +193,20 @@ fn finish(code: i32) -> ! {
             forget_window(&c.paths, &c.color);
         }
     }
+    leave();
     exit(code)
+}
+
+/// This window is closing: off the panel at once.
+fn leave() {
+    let c = ctx();
+    if c.color.is_empty() {
+        return;
+    }
+    for ext in ["", ".session", ".etat", ".titre", ".modele", ".coche", ".question"] {
+        let _ = fs::remove_file(c.paths.run_file(&c.color, ext));
+    }
+    publish_windows(&c.paths);
 }
 
 /// The window is gone. Had we died, the kernel would have sent SIGHUP to Claude.
@@ -208,6 +246,8 @@ fn claude_cmd(extra: &[&str]) -> Vec<String> {
             }
             json!([e])
         };
+        // prints nothing: only tells the title bar the model and effort in use
+        settings["statusLine"] = json!({ "type": "command", "command": format!("{} --ligne", hook.display()) });
         settings["hooks"] = json!({
             "UserPromptSubmit": h("travail", None),
             "PostToolUse": h("travail", Some("*")),
@@ -215,13 +255,17 @@ fn claude_cmd(extra: &[&str]) -> Vec<String> {
             "Notification": h("attente", None),
         });
     }
-    let mut cmd = vec![claude.to_string_lossy().into_owned()];
+    // claude-relais (~/claude-tel) lets the phone type in the window and read its screen, even locked
+    let relais = c.paths.bin.join("claude-relais");
+    let mut cmd: Vec<String> = relais.exists().then(|| relais.to_string_lossy().into_owned()).into_iter().collect();
+    cmd.push(claude.to_string_lossy().into_owned());
     cmd.extend(extra.iter().map(|s| s.to_string()));
     cmd.extend(["--settings".to_string(), settings.to_string()]);
     cmd
 }
 
 struct Watch {
+    id: String,
     file: Box<dyn Fn() -> Option<PathBuf> + Send>,
     title: String,
     custom: bool,
@@ -230,11 +274,198 @@ struct Watch {
 /// Keeps the bar up to date: Claude's state (written by claude-hook) every second, and
 /// the conversation title (automatic title, /rename) every 3 s, reading only what was
 /// appended to the conversation file.
+/// Notes where the window is (asked to KWin), so a crash or a shutdown can put it back.
+fn note_place(uuid: &mut Option<String>, last: &mut String) {
+    let c = ctx();
+    if uuid.is_none() {
+        *uuid = window_of(unsafe { libc::getppid() } as u32);
+    }
+    let Some(id) = uuid.as_deref() else { return };
+    match window_place(id) {
+        Some(place) if place.to_string() != *last => {
+            if !placed_by_kwin(&c.paths, &c.color, &place) {
+                record_place(&c.paths, &c.color, &place);
+            }
+            *last = place.to_string();
+        }
+        Some(_) => {}
+        None => *uuid = None,
+    }
+}
+
+fn wait_window(konsole: u32) -> Option<String> {
+    (0..20).find_map(|i| {
+        if i > 0 {
+            sleep(Duration::from_millis(250));
+        }
+        window_of(konsole)
+    })
+}
+
+fn spot(p: &Value) -> String {
+    format!("{},{} ({}×{})", p["x"], p["y"], p["w"], p["h"])
+}
+
+/// For 10 s, puts the window back at `place` whenever it is somewhere else. Where it ends,
+/// and how many times it was put there.
+fn settle(konsole: u32, uuid: &mut String, place: &Value) -> (Option<Value>, u32) {
+    let c = ctx();
+    let (mut now, mut tries) = (None, 1);
+    for wait in [300, 700, 1500, 3000, 5000] {
+        sleep(Duration::from_millis(wait));
+        now = window_place(uuid).or_else(|| {
+            *uuid = window_of(konsole)?;
+            window_place(uuid)
+        });
+        if !now.as_ref().is_some_and(|p| same_position(p, place)) {
+            tries += 1;
+            restore_place(&c.paths, konsole, place);
+        }
+    }
+    (now, tries)
+}
+
+/// A new window goes to a free quarter of the desktop shown (user's choice, 17/11), or
+/// stays in the middle where KWin put it when none is free.
+fn place_new() {
+    let c = ctx();
+    let konsole = unsafe { libc::getppid() } as u32;
+    let Some(mut uuid) = wait_window(konsole) else { return };
+    let Some(first) = window_place(&uuid) else { return };
+    // twice: KWin may still undo a move made this early
+    let target = (0..2).find_map(|_| {
+        to_free_quarter(&c.paths, konsole);
+        window_place(&uuid).filter(|p| !same_position(p, &first))
+    });
+    let Some(target) = target else {
+        log(&format!("fenêtre neuve laissée en {} : aucun quart libre", spot(&first)));
+        return;
+    };
+    note_kwin_spot(&c.paths, &c.color, konsole, &first);
+    match settle(konsole, &mut uuid, &target) {
+        (Some(p), tries) if same_position(&p, &target) => log(&format!(
+            "fenêtre neuve mise dans un quart libre : {} ({tries} essai{})",
+            spot(&p),
+            if tries > 1 { "s" } else { "" }
+        )),
+        (now, _) => log(&format!(
+            "fenêtre neuve pas restée dans son quart {} : en {}",
+            spot(&target),
+            now.as_ref().map(spot).unwrap_or_else(|| "?".into())
+        )),
+    }
+}
+
+/// A window reopened after a crash goes back where it was, once KWin shows it. Then it is
+/// checked for 10 s and put back again if needed: when the windows reopen at login, KWin
+/// may send one back to its own spot afterwards (bleu and vert, 16/11).
+fn put_back(place: Value) {
+    let c = ctx();
+    let konsole = unsafe { libc::getppid() } as u32;
+    let Some(mut uuid) = wait_window(konsole) else {
+        log("fenêtre introuvable : pas remise à sa place");
+        return;
+    };
+    let first = window_place(&uuid);
+    if let Some(first) = &first {
+        note_kwin_spot(&c.paths, &c.color, konsole, first);
+    }
+    restore_place(&c.paths, konsole, &place);
+    let (now, tries) = settle(konsole, &mut uuid, &place);
+    let kwin = first.as_ref().map(spot).unwrap_or_else(|| "?".into());
+    match now {
+        Some(p) if same_position(&p, &place) => log(&format!(
+            "fenêtre remise à sa place {} (KWin l'avait mise en {kwin}, {tries} essai{})",
+            spot(&p),
+            if tries > 1 { "s" } else { "" }
+        )),
+        Some(p) => log(&format!("fenêtre pas restée à sa place : en {} au lieu de {} (KWin : {kwin})", spot(&p), spot(&place))),
+        None => log("fenêtre perdue de vue pendant la remise à sa place"),
+    }
+}
+
+/// Claude's state as a colored line under the title (Konsole's tab color): yellow while it
+/// works, red when it waits for approval, green when it is done.
+fn state_stripe(state: &str) {
+    let color = match state {
+        "travail" => "#eab308",
+        "attente" => "#ef4444",
+        "fini" => "#22c55e",
+        _ => "",
+    };
+    let Ok(bus) = dbus::blocking::Connection::new_session() else { return };
+    let konsole = unsafe { libc::getppid() };
+    let proxy = bus.with_proxy(format!("org.kde.konsole-{konsole}"), "/Sessions/1", Duration::from_millis(500));
+    let _: Result<(), _> = proxy.method_call("org.kde.konsole.Session", "setTabColor", (color,));
+}
+
+/// What is typed in the input box, saved every 6 s (when it changed) so a crash or a
+/// shutdown doesn't lose it.
+fn note_draft(bus: &mut Option<dbus::blocking::Connection>, last: &mut Option<String>, session: &str) {
+    let c = ctx();
+    if bus.is_none() {
+        *bus = dbus::blocking::Connection::new_session().ok();
+    }
+    let Some(conn) = bus.as_ref() else { return };
+    let konsole = unsafe { libc::getppid() } as u32;
+    let Some(text) = konsole_screen(conn, konsole).and_then(|s| input_box(&s)) else { return };
+    if last.as_deref() != Some(text.as_str()) {
+        record_draft(&c.paths, &c.color, session, &text);
+        *last = Some(text);
+    }
+}
+
+/// SIGHUP must reach the main thread (blocked in waitpid), not these helpers.
+fn spawn_quiet(f: impl FnOnce() + Send + 'static) {
+    unsafe {
+        let mut hup: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut hup);
+        libc::sigaddset(&mut hup, libc::SIGHUP);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &hup, std::ptr::null_mut());
+        thread::spawn(f);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &hup, std::ptr::null_mut());
+    }
+}
+
+/// Title of the background agent Claude's agents view shows in this window instead of its
+/// own conversation (~/.claude/sessions/<pid>.json says parkedJobId), while it does.
+/// `found` keeps which of those files is this window's Claude.
+fn parked_title(paths: &Paths, sid: &str, found: &mut Option<PathBuf>) -> Option<String> {
+    let read = |p: &Path| fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let mine = |v: &Value| v["sessionId"].as_str() == Some(sid);
+    let claude = match found.as_deref().and_then(read).filter(mine) {
+        Some(v) => v,
+        None => {
+            let dir = fs::read_dir(paths.home.join(".claude/sessions")).ok()?;
+            let (p, v) = dir
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .find_map(|p| read(&p).filter(mine).map(|v| (p, v)))?;
+            *found = Some(p);
+            v
+        }
+    };
+    let job = claude["parkedJobId"].as_str().filter(|j| !j.is_empty() && j.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    let job = read(&paths.home.join(format!(".claude/jobs/{job}/state.json")))?;
+    let agent = job["sessionId"].as_str()?;
+    titles::stored(paths, agent)
+        .map(|t| t.titre)
+        .filter(|t| !t.is_empty())
+        .or_else(|| index::find_session(paths, agent).map(|s| s.title).filter(|t| !t.is_empty()))
+        .or_else(|| job["name"].as_str().map(str::to_string))
+}
+
 fn watch_title(w: Watch) {
     let c = ctx();
     let state_file = c.paths.run_file(&c.color, ".etat");
+    let model_file = c.paths.run_file(&c.color, ".modele");
     let (mut pos, mut tick) = (None::<u64>, 0u64);
     let (mut current, mut has_custom) = (w.title, w.custom);
+    let (mut window, mut place) = (None, String::new());
+    let mut has_short = false;
+    let (mut bus, mut draft) = (None, None);
+    let (mut parked, mut claude_file) = (None::<String>, None);
     loop {
         sleep(Duration::from_secs(1));
         tick += 1;
@@ -242,8 +473,38 @@ fn watch_title(w: Watch) {
         if state != BAR.lock().unwrap().state {
             update_bar(None, Some(&state));
         }
+        let model = fs::read_to_string(&model_file).map(|s| s.trim().to_string()).unwrap_or_default();
+        if model != BAR.lock().unwrap().model {
+            BAR.lock().unwrap().model = model;
+            update_bar(None, None);
+        }
+        if !c.color.is_empty() && tick % 30 == 5 {
+            note_place(&mut window, &mut place);
+        }
+        if !c.color.is_empty() && tick % 6 == 0 {
+            note_draft(&mut bus, &mut draft, &w.id);
+        }
         if tick % 3 != 0 {
             continue;
+        }
+        let agent = parked_title(&c.paths, &w.id, &mut claude_file);
+        if agent != parked {
+            log(&format!("agent en fond affiché : {agent:?}"));
+            parked = agent;
+            update_bar(Some(parked.as_deref().unwrap_or(&current)), None);
+        }
+        // short title from Haiku (claude-titre): wins over Claude's automatic one
+        if !has_custom
+            && let Some(t) = titles::stored(&c.paths, &w.id).map(|t| t.titre).filter(|t| !t.is_empty())
+        {
+            has_short = true;
+            if t != current {
+                current = t;
+                if parked.is_none() {
+                    update_bar(Some(&current), None);
+                }
+                log(&format!("titre court : {current:?}"));
+            }
         }
         let Some(path) = (w.file)() else { continue };
         let Ok(size) = fs::metadata(&path).map(|m| m.len()) else { continue };
@@ -263,13 +524,15 @@ fn watch_title(w: Watch) {
         let Some(nl) = chunk.iter().rposition(|&b| b == b'\n') else { continue };
         pos = Some(start + nl as u64 + 1);
         let (custom, ai) = index::titles_in(&chunk[..=nl]);
-        let new = custom.clone().or(if has_custom { None } else { ai });
+        let new = custom.clone().or(if has_custom || has_short { None } else { ai });
         has_custom |= custom.is_some();
         if let Some(t) = new
             && t != current
         {
             current = t;
-            update_bar(Some(&current), None);
+            if parked.is_none() {
+                update_bar(Some(&current), None);
+            }
             log(&format!("titre mis à jour : {current:?}"));
         }
     }
@@ -287,11 +550,20 @@ fn launch(cwd: &Path, args: Vec<String>, watch: Watch) -> ! {
         env::set_var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
         env::set_var("CLAUDE_KONSOLE_PID", libc::getppid().to_string()); // tells claude-hook if the window has focus
         env::set_var("CLAUDE_REPRISE", "1"); // claude-hook may record this window, finish() cleans up
+        // Ctrl+G opens the message in Kate, where a copied image pastes as a file mark
+        if which("kate").is_some() {
+            let editor = ctx().paths.bin.join("claude-editeur");
+            env::set_var("VISUAL", &editor);
+            env::set_var("EDITOR", &editor);
+        }
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_hangup as *const () as usize;
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut()); // no SA_RESTART: waitpid returns
     }
+    // Claude's classic renderer writes after whatever is on screen: start from a clean one,
+    // without the menu's questions in the scrollback either
+    print!("\x1b[0m\x1b[H\x1b[2J\x1b[3J");
     let _ = io::stdout().flush();
     let cargs: Vec<CString> = args.iter().filter_map(|a| CString::new(a.as_str()).ok()).collect();
     let mut argv: Vec<*const libc::c_char> = cargs.iter().map(|a| a.as_ptr()).collect();
@@ -319,15 +591,7 @@ fn launch(cwd: &Path, args: Vec<String>, watch: Watch) -> ! {
             libc::signal(s, libc::SIG_IGN);
         }
     }
-    // SIGHUP must reach this thread, blocked in waitpid, not the title watcher
-    unsafe {
-        let mut hup: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut hup);
-        libc::sigaddset(&mut hup, libc::SIGHUP);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &hup, std::ptr::null_mut());
-        thread::spawn(move || watch_title(watch));
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &hup, std::ptr::null_mut());
-    }
+    spawn_quiet(move || watch_title(watch));
     loop {
         let mut status = 0;
         if unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) } < 0 {
@@ -415,7 +679,7 @@ fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-fn new_session(title: Option<String>) -> ! {
+fn new_session(title: Option<String>, folder: Option<PathBuf>) -> ! {
     let c = ctx();
     log("nouvelle conversation");
     println!("{BOLD}{}Nouvelle conversation{RESET}\n", fg(c.light));
@@ -430,7 +694,13 @@ fn new_session(title: Option<String>) -> ! {
         }
         None => ask(&mut p, &format!("Titre   {GREY}(Entrée = titre automatique){RESET} : "), false),
     };
-    let cwd = ask_dir(&mut p, &menu::recent_dirs(&c.paths));
+    let cwd = match folder {
+        Some(d) => {
+            println!("Dossier : {}", short_dir(&c.paths.home, &d.to_string_lossy()));
+            d
+        }
+        None => ask_dir(&mut p, &menu::recent_dirs(&c.paths)),
+    };
     let sid = uuid4(); // known in advance, so the title of the conversation can be followed
     let shown = if title.is_empty() { "Nouvelle conversation".to_string() } else { title.clone() };
     update_bar(Some(&shown), None);
@@ -441,8 +711,18 @@ fn new_session(title: Option<String>) -> ! {
         args.extend(["-n", title.as_str()]);
     }
     let id = sid.clone();
-    let watch = Watch { file: Box::new(move || index::session_file(&ctx().paths, &id)), title: shown, custom: !title.is_empty() };
-    launch(&cwd, claude_cmd(&args), watch)
+    let watch = Watch {
+        id: sid.clone(),
+        file: Box::new(move || index::session_file(&ctx().paths, &id)),
+        title: shown,
+        custom: !title.is_empty(),
+    };
+    let mut cmd = claude_cmd(&args);
+    // first message typed on the phone (claude-tel)
+    if let Some(m) = FIRST_MESSAGE.get() {
+        cmd.push(if m.starts_with('-') { format!(" {m}") } else { m.clone() });
+    }
+    launch(&cwd, cmd, watch)
 }
 
 fn resume(s: Session, move_to_own_color: bool) {
@@ -453,10 +733,15 @@ fn resume(s: Session, move_to_own_color: bool) {
         && pref != c.color
         && !color_taken(&c.paths, &pref)
     {
-        // its usual color is free: reopen it in a window of that color, this one closes
+        // its usual color is free: reopen it in a window of that color, at this one's place,
+        // and this one closes
         log(&format!("reprise de {} dans une fenêtre {pref} (couleur habituelle)", s.id));
-        let _ = detach(Command::new(c.paths.bin.join("claude-window")).args(["--couleur", &pref, "--reprendre", &s.id]))
-            .spawn();
+        let mut cmd = Command::new(c.paths.bin.join("claude-window"));
+        cmd.args(["--couleur", &pref, "--reprendre", &s.id]);
+        if let Some(place) = window_of(unsafe { libc::getppid() } as u32).and_then(|w| window_place(&w)) {
+            cmd.env("CLAUDE_REPRISE_PLACE", place.to_string());
+        }
+        let _ = detach(&mut cmd).spawn();
         return;
     }
     let cwd = s.meta.cwd.as_deref().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| c.paths.home.clone());
@@ -464,8 +749,17 @@ fn resume(s: Session, move_to_own_color: bool) {
     remember_color(&s.id);
     mark_session(&s.id);
     let file = s.file.clone();
-    let watch = Watch { file: Box::new(move || Some(file.clone())), title: s.title.clone(), custom: s.meta.custom.is_some() };
-    launch(&cwd, claude_cmd(&["--resume", &s.id]), watch)
+    let watch = Watch {
+        id: s.id.clone(),
+        file: Box::new(move || Some(file.clone())),
+        title: s.title.clone(),
+        custom: s.meta.custom.is_some(),
+    };
+    let mut args = vec!["--resume", s.id.as_str()];
+    if let Some(draft) = &c.resumed_draft {
+        args.extend(["--prefill", draft.as_str()]); // back in the input box, not sent
+    }
+    launch(&cwd, claude_cmd(&args), watch)
 }
 
 /// claude-window adds a Konsole settings folder to XDG_CONFIG_DIRS; everything started
@@ -498,16 +792,27 @@ fn fzf_args(menu_bin: &str) -> Vec<String> {
         "--border=none",
         "--prompt=Rechercher › ",
         "--header=Entrée : ouvrir · Ctrl-N : nouvelle · Échap : quitter   ● = déjà ouverte\n\
-         Ctrl-F : chercher dans les messages · Ctrl-T : revenir aux titres · Ctrl-E : épingler",
+         Ctrl-F : chercher dans les messages · Ctrl-T : revenir aux titres\n\
+         Ctrl-E : épingler · Ctrl-R : renommer · Ctrl-D : supprimer",
         "--print-query",
         "--expect=ctrl-n",
-        // in "messages" mode, Enter with no result doesn't create a conversation
-        "--bind=enter:transform:case \"$FZF_PROMPT\" in Dans*) echo accept;; *) echo accept-or-print-query;; esac",
-        "--bind=start:unbind(change)",
+        // the cursor stays on the same conversation when the list is reloaded
+        "--id-nth=1",
+        "--bind=start:unbind(change,focus)",
     ]
     .into_iter()
     .map(String::from)
     .chain([
+        // in "messages" mode, Enter with no result doesn't create a conversation
+        format!(
+            "--bind=enter:transform:case \"$FZF_PROMPT\" in Nouveau*) {m} nommer {{q}};; Dans*) echo accept;; \
+             *) echo accept-or-print-query;; esac"
+        ),
+        format!("--bind=esc:transform:case \"$FZF_PROMPT\" in Nouveau*) {m} annuler;; *) echo abort;; esac"),
+        format!("--bind=ctrl-r:transform:{m} renommer {{1}}"),
+        format!("--bind=ctrl-d:transform:{m} supprimer {{1}}"),
+        // moving after a first Ctrl-D cancels it
+        format!("--bind=focus:execute-silent({m} oublier)+change-footer()+unbind(focus)"),
         format!("--bind=ctrl-f:change-prompt(Dans les messages › )+disable-search+reload({m} search {{q}})+first+rebind(change)"),
         format!("--bind=change:reload({m} search {{q}})+first"),
         format!("--bind=ctrl-e:execute-silent({m} pin {{1}})+change-prompt(Rechercher › )+enable-search+unbind(change)+reload({m} list)"),
@@ -524,19 +829,43 @@ fn fzf_args(menu_bin: &str) -> Vec<String> {
 }
 
 fn main() {
+    run();
+    leave();
+}
+
+fn run() {
     restore_config_dirs();
     let c = ctx();
     log(&format!("démarrage (cadre {})", if c.color.is_empty() { "?" } else { &c.color }));
     if !c.color.is_empty() {
-        let _ = fs::remove_file(c.paths.run_file(&c.color, ".etat"));
-        let _ = fs::remove_file(c.paths.run_file(&c.color, ".session"));
+        for ext in [".etat", ".session", ".coche", ".question"] {
+            let _ = fs::remove_file(c.paths.run_file(&c.color, ext));
+        }
     }
     update_bar(Some("Claude Code"), Some(""));
+    // conversations still without a short title get one, in the background
+    let _ = detach(Command::new(c.paths.bin.join("claude-titre")).arg("--tout")).spawn();
     let direct = env::var("CLAUDE_RESUME_SID").unwrap_or_default();
+    let folder = env::var_os("CLAUDE_NEW_DIR").map(PathBuf::from).filter(|d| d.is_dir());
+    // a new conversation asked from the phone: its title and first message (claude-tel)
+    let new_title = env::var("CLAUDE_NEW_TITLE").ok().filter(|t| !t.trim().is_empty());
+    if let Some(m) = env::var("CLAUDE_NEW_MESSAGE").ok().filter(|m| !m.trim().is_empty()) {
+        let _ = FIRST_MESSAGE.set(m);
+    }
     // SAFETY: still single-threaded
     unsafe {
         env::remove_var("CLAUDE_RESUME_SID");
+        env::remove_var("CLAUDE_NEW_DIR");
+        env::remove_var("CLAUDE_NEW_TITLE");
+        env::remove_var("CLAUDE_NEW_MESSAGE");
         env::remove_var("CLAUDE_REPRISE_ETAT");
+        env::remove_var("CLAUDE_REPRISE_PLACE");
+        env::remove_var("CLAUDE_REPRISE_BROUILLON");
+    }
+    if let Some(place) = c.resumed_place.clone() {
+        spawn_quiet(move || put_back(place));
+    } else if !c.color.is_empty() {
+        spawn_quiet(place_new);
     }
     if !direct.is_empty()
         && let Some(s) = index::find_session(&c.paths, &direct)
@@ -544,6 +873,10 @@ fn main() {
         log(&format!("ouverture directe de {direct}"));
         clear_screen();
         return resume(s, false);
+    }
+    if let Some(d) = folder {
+        log(&format!("nouvelle conversation dans {}", d.display()));
+        new_session(new_title, Some(d));
     }
 
     let rows = menu::list(&c.paths);
@@ -567,10 +900,10 @@ fn main() {
     clear_screen();
 
     if key == "ctrl-n" || choice.is_empty() {
-        new_session((!query.is_empty()).then(|| query.to_string()));
+        new_session((!query.is_empty()).then(|| query.to_string()), None);
     }
     if sid == NEW_ID {
-        new_session(None);
+        new_session(None, None);
     }
     if let Some(w) = open_windows(&c.paths).get(sid) {
         // already open: show its window instead of opening a second one
@@ -580,5 +913,39 @@ fn main() {
     }
     if let Some(s) = index::find_session(&c.paths, sid) {
         resume(s, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_window_shows_the_agent_title() {
+        let d = std::env::temp_dir().join(format!("fenetre-garee-{}", std::process::id()));
+        let paths = Paths {
+            home: d.clone(),
+            titles: d.join("titres"),
+            projects: d.join(".claude/projects"),
+            cache: d.join("cache"),
+            index: d.join("cache/index"),
+            ..Paths::new()
+        };
+        fs::create_dir_all(d.join(".claude/sessions")).unwrap();
+        fs::create_dir_all(d.join(".claude/jobs/abc123")).unwrap();
+        fs::create_dir_all(&paths.titles).unwrap();
+        let mine = d.join(".claude/sessions/42.json");
+        fs::write(d.join(".claude/sessions/7.json"), r#"{"sessionId":"autre","parkedJobId":"zzz"}"#).unwrap();
+        fs::write(&mine, r#"{"sessionId":"fenetre","parkedJobId":"abc123"}"#).unwrap();
+        fs::write(d.join(".claude/jobs/abc123/state.json"), r#"{"sessionId":"agent","name":"nom-auto"}"#).unwrap();
+        let mut found = None;
+        assert_eq!(parked_title(&paths, "fenetre", &mut found).as_deref(), Some("nom-auto"));
+        assert_eq!(found.as_deref(), Some(mine.as_path()));
+        fs::write(paths.titles.join("agent.json"), r#"{"titre":"Site révision"}"#).unwrap();
+        assert_eq!(parked_title(&paths, "fenetre", &mut found).as_deref(), Some("Site révision"));
+        fs::write(&mine, r#"{"sessionId":"fenetre"}"#).unwrap();
+        assert_eq!(parked_title(&paths, "fenetre", &mut found), None);
+        assert_eq!(parked_title(&paths, "personne", &mut None), None);
+        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -18,18 +18,20 @@
 
 ## Les fenêtres
 
-- **Une couleur par fenêtre** (8 couleurs : bleu, violet, orange, vert, rose, cyan, jaune, rouge). La barre d'onglet, le cadre, le curseur et le thème de Claude Code prennent cette couleur, et une conversation garde la sienne d'une fois sur l'autre. Les fenêtres inactives sont atténuées. Une 9e fenêtre est refusée avec une notification plutôt que de réutiliser une couleur.
+- **Une couleur par fenêtre** (22 couleurs). La barre d'onglet, le cadre, le curseur et le thème de Claude Code prennent cette couleur, et une conversation garde la sienne d'une fois sur l'autre. Les fenêtres inactives sont atténuées. Quand toutes sont prises, les suivantes s'ouvrent quand même (jusqu'à 50 de plus) : elles s'appellent contour-1, contour-2…, ont un cadre en tirets violet vif et leur numéro à gauche de la barre.
 - **La barre affiche le titre de la conversation** et le suit en direct (titre automatique de Claude, ou `/rename`), précédé de l'état : ⏳ Claude travaille, ✓ à toi, ❗ Claude attend ton accord.
+- **Des titres courts** : quand Claude Code n'en donne pas, un titre de 2 ou 3 mots est demandé à Haiku en arrière-plan, plus un sous-titre affiché dans l'aperçu du menu. Tes propres titres gagnent toujours.
+- **Une case à cocher** au bout de la barre (☐ → ☑) pour marquer une conversation ; elle reste cochée quand la fenêtre se rouvre. Elle est dessinée par un petit greffon Konsole.
 - **Notification quand Claude a fini** ou attend une permission, seulement si tu ne regardes pas déjà cette fenêtre. Son bouton « Afficher » la ramène. Écran verrouillé : la notification part aussi sur ton téléphone avec [ntfy](https://ntfy.sh), si un topic est réglé dans `~/.config/claude-usage/config.json` (le même que [claude-usage-plasma](https://github.com/glime32/claude-usage-plasma), qui montre aussi une pastille par fenêtre ouverte).
-- **Une entrée par fenêtre dans la barre des tâches**, au lieu de tout ranger sous Konsole. Son icône est une tuile arrondie à la couleur de la fenêtre, avec la mascotte de Claude Code dessus, dessinée sur des pixels entiers pour rester nette en 32 px.
-- **De retour après un plantage ou un arrêt** : à l'ouverture de session suivante, chaque fenêtre fermée par un plantage, une déconnexion ou un arrêt se rouvre sur la même conversation, dans la même couleur, avec son dernier état (Claude ne repart pas tout seul). Une fenêtre que tu fermes toi-même, ou dont tu quittes Claude, est oubliée.
-- **Ctrl+Z marche** : le lanceur reste derrière Claude et le relance, car il n'y a pas de shell dans la fenêtre pour taper `fg`.
+- **Les fenêtres Claude au milieu de la barre des tâches**, dans le widget « Fenêtres Claude » : il ne montre que celles qui travaillent, qui attendent ton accord ou qui ont fini sur une question. Un bouton à 4 points ouvre la liste de toutes, triée par urgence, où tu cherches en tapant (titre ou couleur, sans accents ni majuscules). Chaque tuile est un carré arrondi à la couleur de la fenêtre, avec la mascotte de Claude Code dessus, dessinée sur des pixels entiers pour rester nette en 32 px.
+- **De retour après un plantage ou un arrêt** : à l'ouverture de session suivante, chaque fenêtre fermée par un plantage, une déconnexion ou un arrêt se rouvre sur la même conversation, dans la même couleur, à sa place sur son bureau, avec son dernier état et le texte que tu n'avais pas encore envoyé (Claude ne repart pas tout seul). Une fenêtre que tu fermes toi-même, ou dont tu quittes Claude, est oubliée.
+- **Ctrl+Z annule ce que tu tapes**, comme dans un éditeur de texte (table de touches Konsole `claude.keytab`), au lieu de suspendre Claude. Les fenêtres neuves s'ouvrent dans un quart d'écran libre.
 
 Les fenêtres n'ont pas de barre de titre KDE : déplace-les avec **Meta + glisser**, redimensionne avec **Meta + clic droit glissé**.
 
 ## Installation
 
-Il faut KDE Plasma 6, Konsole, fzf, Rust (`cargo`) et [Claude Code](https://claude.com/claude-code).
+Il faut KDE Plasma 6, Konsole, fzf, Rust (`cargo`) et [Claude Code](https://claude.com/claude-code). Pour la case à cocher : g++ et Qt 6 de développement (facultatif).
 
 ```bash
 git clone https://github.com/glime32/claude-launcher-kde && cd claude-launcher-kde && ./install.sh
@@ -39,7 +41,7 @@ Ensuite, cherche **Claude Code** dans le lanceur d'applications, ou Meta+C. Pour
 
 ## Comment ça marche
 
-Tout est en Rust (la version 0.1 était en bash et Python) : une petite bibliothèque commune et six binaires installés dans `~/.local/bin`.
+Tout est en Rust (la version 0.1 était en bash et Python) : une petite bibliothèque commune et huit binaires installés dans `~/.local/bin`.
 
 | Binaire | Rôle |
 |---|---|
@@ -49,6 +51,8 @@ Tout est en Rust (la version 0.1 était en bash et Python) : une petite biblioth
 | `claude-hook` | Crochet de Claude Code (passé par `--settings`, seulement dans ces fenêtres) : écrit l'état, en garde une copie synchronisée sur le disque pour la réouverture, et envoie les notifications. Il n'affiche jamais rien, sinon Claude l'ajouterait à la conversation. |
 | `claude-focus` | Met une fenêtre au premier plan par son pid (petit script KWin). |
 | `claude-couleurs` | Génère pour chaque couleur la feuille de style Konsole, le thème Claude Code (`~/.claude/themes/`), les icônes, un `.desktop` caché et une règle KWin sans décoration. |
+| `claude-titre` | Demande à Haiku un titre court et un sous-titre pour une conversation (une fois, en arrière-plan). |
+| `claude-editeur` | Éditeur de Ctrl+G : ouvre Kate, et une image collée devient un fichier dans `~/claude/images/` que Claude peut lire. |
 
 Quelques bizarreries de KDE gérées en route :
 

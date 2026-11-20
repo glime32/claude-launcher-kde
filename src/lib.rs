@@ -1,6 +1,8 @@
 pub mod index;
 pub mod menu;
+pub mod titles;
 
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -22,9 +24,12 @@ pub struct Paths {
     pub cache: PathBuf,
     pub index: PathBuf,
     pub pins: PathBuf,
+    /// conversations marked ☑ with the box at the right of their window's bar
+    pub checks: PathBuf,
     pub color_map: PathBuf,
     pub log: PathBuf,
     pub windows: PathBuf,
+    pub titles: PathBuf,
     pub run: PathBuf,
     pub conf: PathBuf,
     pub palette: PathBuf,
@@ -48,9 +53,11 @@ impl Paths {
             index: cache.join("claude-launcher/index"),
             cache: cache.join("claude-launcher"),
             pins: state.join("claude-window/epingles.json"),
+            checks: state.join("claude-window/coches.json"),
             color_map: state.join("claude-window/couleurs-conversations.json"),
             log: state.join("claude-launcher.log"),
             windows: state.join("claude-window/fenetres"),
+            titles: state.join("claude-window/titres"),
             run: run.join("claude-couleurs"),
             palette: conf.join("couleurs"),
             bin: home.join(".local/bin"),
@@ -94,6 +101,15 @@ pub fn parse_rgb(s: &str) -> Option<Rgb> {
     Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
 }
 
+/// Windows opened once the colors are all taken have no color of their own: they are
+/// named contour-1, contour-2… (after the colors in the palette file), with a dashed frame
+/// and their number.
+pub const CONTOUR: &str = "contour-";
+
+pub fn contour_number(name: &str) -> Option<u32> {
+    name.strip_prefix(CONTOUR)?.parse().ok().filter(|n| *n > 0)
+}
+
 /// Color of the current window, set by claude-window (violet outside of one).
 pub fn frame_rgb() -> Rgb {
     env::var("CLAUDE_FRAME_RGB").ok().and_then(|s| parse_rgb(&s)).unwrap_or((139, 92, 246))
@@ -133,7 +149,7 @@ pub fn open_windows(paths: &Paths) -> HashMap<String, Window> {
     let mut out = HashMap::new();
     for (color, rgb) in palette(paths) {
         let Some(pid) = read_trim(paths.run_file(&color, "")) else { continue };
-        if !cmdline(&pid).is_some_and(|c| c.contains(&format!("claude-code-{color}"))) {
+        if !cmdline(&pid).is_some_and(|c| c.contains(&format!("claude-code-{color} "))) {
             continue;
         }
         let Some(session) = read_trim(paths.run_file(&color, ".session")) else { continue };
@@ -141,6 +157,51 @@ pub fn open_windows(paths: &Paths) -> HashMap<String, Window> {
         out.insert(session, Window { color, rgb, state, pid });
     }
     out
+}
+
+pub fn checked(paths: &Paths) -> Vec<String> {
+    fs::read(&paths.checks).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// `$RUN/<color>.coche` exists while the window's conversation is checked: the Konsole
+/// plugin draws ☑ instead of ☐ in the bar.
+pub fn show_check(paths: &Paths, color: &str, session: &str) {
+    let file = paths.run_file(color, ".coche");
+    if checked(paths).iter().any(|s| s == session) {
+        let _ = fs::write(file, "");
+    } else {
+        let _ = fs::remove_file(file);
+    }
+}
+
+/// Checks or unchecks the conversation of a window, kept after it closes.
+pub fn toggle_check(paths: &Paths, color: &str, session: &str) {
+    let mut list = checked(paths);
+    match list.iter().position(|s| s == session) {
+        Some(i) => {
+            list.remove(i);
+        }
+        None => list.push(session.to_string()),
+    }
+    if let Some(dir) = paths.checks.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = paths.checks.with_extension("tmp");
+    if fs::write(&tmp, serde_json::to_vec(&list).unwrap_or_default()).is_ok() {
+        let _ = fs::rename(&tmp, &paths.checks);
+    }
+    show_check(paths, color, session);
+    publish_windows(paths);
+}
+
+/// Color and conversation (none while its menu is shown) of the Claude window whose
+/// Konsole is `pid`.
+pub fn window_by_pid(paths: &Paths, pid: u32) -> Option<(String, Option<String>)> {
+    palette(paths).into_iter().map(|(color, _)| color).find_map(|color| {
+        let mine = read_trim(paths.run_file(&color, "")).and_then(|p| p.parse::<u32>().ok()) == Some(pid);
+        let session = read_trim(paths.run_file(&color, ".session")).filter(|s| !s.is_empty());
+        mine.then_some((color, session))
+    })
 }
 
 /// Is this color used by a window (or by a claude-window still starting one)?
@@ -158,6 +219,43 @@ pub fn color_taken(paths: &Paths, color: &str) -> bool {
         let name = name.to_string_lossy();
         name != me && cmdline(&name).is_some_and(|c| c.contains(&wanted))
     })
+}
+
+/// Every open Claude window in one small file, read by the panel widget every 3 s:
+/// $XDG_RUNTIME_DIR/claude-couleurs/fenetres.json. Rewritten by the launchers and the hook
+/// whenever a window opens, closes, or changes title or state.
+pub fn publish_windows(paths: &Paths) {
+    let mut list = Vec::new();
+    let (pinned, ticked) = (menu::pins(paths), checked(paths));
+    for (color, rgb) in palette(paths) {
+        let Some(pid) = read_trim(paths.run_file(&color, "")) else { continue };
+        if !cmdline(&pid).is_some_and(|c| c.contains(&format!("claude-code-{color} "))) {
+            continue;
+        }
+        let title = read_trim(paths.run_file(&color, ".titre")).filter(|t| !t.is_empty());
+        let session = read_trim(paths.run_file(&color, ".session")).unwrap_or_default();
+        list.push(json!({
+            "couleur": color,
+            "hex": hex(rgb),
+            "pid": pid,
+            "titre": title.unwrap_or_else(|| "Claude Code".into()),
+            "etat": read_trim(paths.run_file(&color, ".etat")).unwrap_or_default(),
+            "icone": paths.icons.join(format!("claude-code-{color}-tuile.png")),
+            "epingle": !session.is_empty() && pinned.contains(&session),
+            "coche": !session.is_empty() && ticked.contains(&session),
+            "question": paths.run_file(&color, ".question").exists(),
+            "session": session,
+        }));
+    }
+    let text = Value::Array(list).to_string();
+    let path = paths.run.join("fenetres.json");
+    if fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return;
+    }
+    let tmp = paths.run.join(format!(".fenetres.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &text).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 
 pub fn now() -> i64 {
@@ -224,15 +322,10 @@ pub fn detach(cmd: &mut Command) -> &mut Command {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
 }
 
-/// Raises and unminimizes the window of process `pid`, through a short KWin script.
-pub fn focus(paths: &Paths, pid: &str) -> bool {
-    let Ok(pid) = pid.trim().parse::<u32>() else { return false };
+/// Runs a short KWin script once.
+fn kwin_script(paths: &Paths, name: &str, script: &str) -> bool {
     let _ = fs::create_dir_all(&paths.run);
-    let js = paths.run.join(format!("activer-{pid}.js"));
-    let name = format!("claude-activer-{pid}");
-    let script = format!(
-        "for (const w of workspace.windowList()) if (w.pid === {pid}) {{ w.minimized = false; workspace.activeWindow = w; }}\n"
-    );
+    let js = paths.run.join(format!("{name}.js"));
     if fs::write(&js, script).is_err() {
         return false;
     }
@@ -240,10 +333,10 @@ pub fn focus(paths: &Paths, pid: &str) -> bool {
         let out = Command::new("qdbus6").args(args).stderr(Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let unload = || qdbus(&["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", &name]);
+    let unload = || qdbus(&["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", name]);
     unload();
     let js = js.to_string_lossy();
-    let Some(id) = qdbus(&["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", &js, &name]) else {
+    let Some(id) = qdbus(&["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript", &js, name]) else {
         return false;
     };
     qdbus(&["org.kde.KWin", &format!("/Scripting/Script{id}"), "org.kde.kwin.Script.run"]);
@@ -252,29 +345,295 @@ pub fn focus(paths: &Paths, pid: &str) -> bool {
     true
 }
 
+/// Raises and unminimizes the window of process `pid`.
+pub fn focus(paths: &Paths, pid: &str) -> bool {
+    let Ok(pid) = pid.trim().parse::<u32>() else { return false };
+    let script = format!(
+        "for (const w of workspace.windowList()) if (w.pid === {pid}) {{ w.minimized = false; workspace.activeWindow = w; }}\n"
+    );
+    kwin_script(paths, &format!("claude-activer-{pid}"), &script)
+}
+
+/// Sends the window of process `pid` to desktop number `n` (from 1); you stay where you are.
+pub fn send_to_desktop(paths: &Paths, pid: u32, n: usize) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let script = format!(
+        "const d = workspace.desktops[{}];\nif (d) for (const w of workspace.windowList()) if (w.pid === {pid}) w.desktops = [d];\n",
+        n - 1
+    );
+    kwin_script(paths, &format!("claude-bureau-{pid}"), &script)
+}
+
+fn busctl(args: &[&str]) -> Option<Value> {
+    let out = Command::new("busctl").args(["--user", "--json=short", "call"]).args(args).stderr(Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn window_info(uuid: &str) -> Option<Map<String, Value>> {
+    let reply = busctl(&["org.kde.KWin", "/KWin", "org.kde.KWin", "getWindowInfo", "s", uuid])?;
+    let info = reply["data"][0].as_object()?;
+    (!info.is_empty()).then(|| info.iter().map(|(k, v)| (k.clone(), v["data"].clone())).collect())
+}
+
+/// KWin id of the window of process `pid` (a Konsole: its title ends with « Konsole »).
+pub fn window_of(pid: u32) -> Option<String> {
+    let reply = busctl(&["org.kde.KWin", "/WindowsRunner", "org.kde.krunner1", "Match", "s", "Konsole"])?;
+    reply["data"][0]
+        .as_array()?
+        .iter()
+        .filter_map(|m| m[0].as_str()?.split_once('_').map(|(_, uuid)| uuid.to_string()))
+        .find(|uuid| window_info(uuid).is_some_and(|i| i.get("pid").and_then(Value::as_u64) == Some(pid as u64)))
+}
+
+/// Position, size, maximized / full screen and desktops (empty: all of them) of a window.
+pub fn window_place(uuid: &str) -> Option<Value> {
+    let info = window_info(uuid)?;
+    let flag = |k: &str| info.get(k).is_some_and(|v| v.as_bool() == Some(true) || v.as_i64().is_some_and(|n| n != 0));
+    Some(json!({
+        "x": info.get("x")?, "y": info.get("y")?, "w": info.get("width")?, "h": info.get("height")?,
+        "maxh": flag("maximizeHorizontal"), "maxv": flag("maximizeVertical"), "full": flag("fullscreen"),
+        "desktops": info.get("desktops").cloned().unwrap_or(json!([])),
+    }))
+}
+
+fn same(a: &Value, b: &Value, keys: &[&str]) -> bool {
+    keys.iter().all(|k| match (a[*k].as_f64(), b[*k].as_f64()) {
+        (Some(p), Some(q)) => (p - q).abs() < 1.0,
+        _ => false,
+    })
+}
+
+/// Same position and size, to the pixel.
+pub fn same_spot(a: &Value, b: &Value) -> bool {
+    same(a, b, &["x", "y", "w", "h"])
+}
+
+/// Same position (Konsole may round the size its own way).
+pub fn same_position(a: &Value, b: &Value) -> bool {
+    same(a, b, &["x", "y"])
+}
+
+fn kwin_spot_file(paths: &Paths, color: &str) -> PathBuf {
+    paths.run_file(color, ".place-kwin")
+}
+
+/// Where KWin put a reopened window by itself (centered, or cascaded over the others
+/// reopened at the same time). Kept for the Konsole `konsole` only.
+pub fn note_kwin_spot(paths: &Paths, color: &str, konsole: u32, place: &Value) {
+    let _ = fs::write(kwin_spot_file(paths, color), format!("{konsole}\n{place}"));
+}
+
+/// True when `place` is that spot: the window was not put back, or KWin sent it back
+/// there. Never its place, so never recorded.
+pub fn placed_by_kwin(paths: &Paths, color: &str, place: &Value) -> bool {
+    let Ok(text) = fs::read_to_string(kwin_spot_file(paths, color)) else { return false };
+    let Some((pid, spot)) = text.split_once('\n') else { return false };
+    read_trim(paths.run_file(color, "")).as_deref() == Some(pid)
+        && serde_json::from_str::<Value>(spot).is_ok_and(|spot| same_spot(&spot, place))
+}
+
+/// Moves the window of process `pid` to the first free quarter of the desktop shown (top
+/// left, top right, bottom left, bottom right): one that no other Claude window covers by
+/// half. None free: it stays where it is.
+pub fn to_free_quarter(paths: &Paths, pid: u32) -> bool {
+    let script = format!(
+        "const ici = workspace.currentDesktop;
+for (const w of workspace.windowList()) if (w.pid === {pid}) {{
+    const a = workspace.clientArea(KWin.MaximizeArea, w);
+    const lw = Math.round(a.width / 2), th = Math.round(a.height / 2);
+    const quarts = [
+        {{x: a.x, y: a.y, width: lw, height: th}},
+        {{x: a.x + lw, y: a.y, width: a.width - lw, height: th}},
+        {{x: a.x, y: a.y + th, width: lw, height: a.height - th}},
+        {{x: a.x + lw, y: a.y + th, width: a.width - lw, height: a.height - th}},
+    ];
+    const autres = workspace.windowList().filter(o => o.pid !== {pid} && !o.minimized
+        && String(o.resourceClass).startsWith(\"claude-code-\")
+        && (o.onAllDesktops || o.desktops.some(d => d.id === ici.id)));
+    const couvre = (o, q) => {{
+        const g = o.frameGeometry;
+        const l = Math.min(g.x + g.width, q.x + q.width) - Math.max(g.x, q.x);
+        const h = Math.min(g.y + g.height, q.y + q.height) - Math.max(g.y, q.y);
+        return l > 0 && h > 0 && l * h > q.width * q.height / 2;
+    }};
+    const libre = quarts.find(q => !autres.some(o => couvre(o, q)));
+    if (libre) {{ w.setMaximize(false, false); w.frameGeometry = libre; }}
+}}
+"
+    );
+    kwin_script(paths, &format!("claude-quart-{pid}"), &script)
+}
+
+/// Puts the window of process `pid` back where `place` says.
+pub fn restore_place(paths: &Paths, pid: u32, place: &Value) -> bool {
+    let num = |k: &str| place[k].as_f64().unwrap_or(0.0);
+    let flag = |k: &str| place[k].as_bool().unwrap_or(false);
+    let script = format!(
+        "for (const w of workspace.windowList()) if (w.pid === {pid}) {{
+    const ids = {desktops};
+    if (ids.length === 0) w.onAllDesktops = true;
+    else {{ const ds = workspace.desktops.filter(d => ids.includes(d.id)); if (ds.length) w.desktops = ds; }}
+    w.setMaximize(false, false);
+    w.frameGeometry = {{x: {x}, y: {y}, width: {w}, height: {h}}};
+    if ({maxv} || {maxh}) w.setMaximize({maxv}, {maxh});
+    if ({full}) w.fullScreen = true;
+}}
+",
+        desktops = if place["desktops"].is_array() { place["desktops"].to_string() } else { "[]".into() },
+        x = num("x"),
+        y = num("y"),
+        w = num("w"),
+        h = num("h"),
+        maxv = flag("maxv"),
+        maxh = flag("maxh"),
+        full = flag("full"),
+    );
+    kwin_script(paths, &format!("claude-placer-{pid}"), &script)
+}
+
 /// Open windows are also kept on disk, to reopen them after a crash or a shutdown:
-/// ~/.local/state/claude-window/fenetres/<color> holds « session \n state ».
-/// Synced, since a crash is exactly when it matters.
-pub fn record_window(paths: &Paths, color: &str, session: &str, state: &str) {
+/// ~/.local/state/claude-window/fenetres/<color> holds the session, Claude's state and
+/// where the window was. Synced, since a crash is exactly when it matters.
+pub struct Recorded {
+    pub color: String,
+    pub session: String,
+    pub state: String,
+    pub place: Option<Value>,
+    pub draft: Option<String>,
+}
+
+/// The hook and the launcher both write these files: read, change and write under a lock.
+fn update_record(paths: &Paths, color: &str, change: impl FnOnce(&mut Vec<String>) -> bool) {
+    let path = paths.windows.join(color);
     let tmp = paths.windows.join(format!(".{color}.tmp"));
     let written = (|| -> io::Result<()> {
         fs::create_dir_all(&paths.windows)?;
+        let lock = File::create(paths.windows.join(".verrou"))?;
+        lock.lock()?;
+        let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_string).collect();
+        lines.resize(3, String::new());
+        if !change(&mut lines) {
+            return Ok(());
+        }
         let mut f = File::create(&tmp)?;
-        f.write_all(format!("{session}\n{state}\n").as_bytes())?;
+        f.write_all(format!("{}\n", lines.join("\n")).as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, paths.windows.join(color))
+        fs::rename(&tmp, &path)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
 
-pub fn forget_window(paths: &Paths, color: &str) {
-    let _ = fs::remove_file(paths.windows.join(color));
+pub fn record_window(paths: &Paths, color: &str, session: &str, state: &str) {
+    update_record(paths, color, |lines| {
+        if lines[0] != session {
+            lines[2].clear(); // another conversation: its place is not known yet
+        }
+        lines[0] = session.to_string();
+        lines[1] = state.to_string();
+        true
+    });
 }
 
-/// (color, session, state) of every recorded window.
-pub fn recorded_windows(paths: &Paths) -> Vec<(String, String, String)> {
+/// Claude's state, from the hook. Only for a window already recorded: one closing at the
+/// same moment must not come back to life.
+pub fn record_state(paths: &Paths, color: &str, state: &str) {
+    update_record(paths, color, |lines| {
+        let changed = !lines[0].is_empty() && lines[1] != state;
+        if changed {
+            lines[1] = state.to_string();
+        }
+        changed
+    });
+}
+
+pub fn record_place(paths: &Paths, color: &str, place: &Value) {
+    let place = place.to_string();
+    update_record(paths, color, |lines| {
+        let changed = !lines[0].is_empty() && lines[2] != place;
+        if changed {
+            lines[2] = place;
+        }
+        changed
+    });
+}
+
+pub fn forget_window(paths: &Paths, color: &str) {
+    let lock = File::create(paths.windows.join(".verrou"));
+    if let Ok(lock) = &lock {
+        let _ = lock.lock();
+    }
+    let _ = fs::remove_file(paths.windows.join(color));
+    let _ = fs::remove_file(draft_file(paths, color));
+}
+
+/// Text typed in Claude's input box but not sent yet, read from the screen: the lines
+/// between the last two rules of the box, the first one starting with « ❯ ».
+pub fn input_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let is_rule = |l: &&str| {
+        let t = l.trim();
+        let n = t.chars().filter(|&c| c == '─').count();
+        n >= 10 && n * 10 >= t.chars().count() * 6
+    };
+    let rules: Vec<usize> = (0..lines.len()).filter(|&i| is_rule(&lines[i])).collect();
+    let (&bottom, rest) = rules.split_last()?;
+    let &top = rest.last()?;
+    let body = &lines[top + 1..bottom];
+    let first = body.first()?.trim_start().strip_prefix('❯')?.trim();
+    // a choice list (« ❯ 1. Yes ») is a question from Claude, not something typed
+    if first.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let parts = std::iter::once(first).chain(body[1..].iter().map(|l| l.trim()));
+    Some(parts.filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+fn draft_file(paths: &Paths, color: &str) -> PathBuf {
+    paths.windows.join("brouillons").join(color)
+}
+
+/// Unsent text of a window, kept with its conversation so a reopened window gets it back.
+pub fn record_draft(paths: &Paths, color: &str, session: &str, text: &str) {
+    let path = draft_file(paths, color);
+    if text.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    let written = (|| -> io::Result<()> {
+        fs::create_dir_all(path.parent().unwrap_or(&paths.windows))?;
+        let mut f = File::create(&tmp)?;
+        f.write_all(format!("{session}\n{text}").as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+pub fn recorded_draft(paths: &Paths, color: &str, session: &str) -> Option<String> {
+    let text = fs::read_to_string(draft_file(paths, color)).ok()?;
+    let (owner, draft) = text.split_once('\n')?;
+    (owner == session && !draft.trim().is_empty()).then(|| draft.to_string())
+}
+
+/// What is on the screen of the Konsole window `pid`, asked over D-Bus (allowed, unlike
+/// sending text to it).
+pub fn konsole_screen(bus: &dbus::blocking::Connection, pid: u32) -> Option<String> {
+    let proxy = bus.with_proxy(format!("org.kde.konsole-{pid}"), "/Sessions/1", Duration::from_millis(500));
+    let (text,): (String,) = proxy.method_call("org.kde.konsole.Session", "getAllDisplayedText", (true,)).ok()?;
+    Some(text)
+}
+
+pub fn recorded_windows(paths: &Paths) -> Vec<Recorded> {
     let mut out = Vec::new();
     for entry in fs::read_dir(&paths.windows).into_iter().flatten().flatten() {
         let color = entry.file_name().to_string_lossy().into_owned();
@@ -283,11 +642,33 @@ pub fn recorded_windows(paths: &Paths) -> Vec<(String, String, String)> {
         }
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         let mut lines = text.lines().map(str::trim);
-        let (session, state) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        let session = lines.next().unwrap_or("").to_string();
+        let state = lines.next().unwrap_or("").to_string();
+        let place = lines.next().and_then(|l| serde_json::from_str(l).ok());
         if !session.is_empty() {
-            out.push((color, session.to_string(), state.to_string()));
+            let draft = recorded_draft(paths, &color, &session);
+            out.push(Recorded { color, session, state, place, draft });
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.color.cmp(&b.color));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_box;
+
+    #[test]
+    fn reads_the_input_box() {
+        let rule = "─".repeat(40);
+        let screen = format!(
+            "  - Limites Firebase\n{rule} site sondage ─\n❯ 1 gabriela g pas les 36 prenom sadly \n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+        );
+        assert_eq!(input_box(&screen).as_deref(), Some("1 gabriela g pas les 36 prenom sadly"));
+        let wrapped = format!("{rule}\n❯ une longue phrase coupée\n  sur deux lignes\n{rule}\n");
+        assert_eq!(input_box(&wrapped).as_deref(), Some("une longue phrase coupée sur deux lignes"));
+        assert_eq!(input_box(&format!("{rule}\n❯ \n{rule}\n")).as_deref(), Some(""));
+        assert_eq!(input_box(&format!("{rule}\n❯ 1. Yes\n  2. No\n{rule}\n")), None);
+        assert_eq!(input_box("rien à voir\n"), None);
+    }
 }

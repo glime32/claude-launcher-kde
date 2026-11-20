@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [{ "Name": "glime" }],
+        "Category": "Windows and Tasks",
+        "Description": "Les fenêtres Claude Code au milieu de la barre, avec leur état",
+        "Icon": "utilities-terminal",
+        "Id": "org.glime.claudefenetres",
+        "License": "GPL-2.0-or-later",
+        "Name": "Fenêtres Claude",
+        "Version": "1.5"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

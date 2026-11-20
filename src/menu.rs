@@ -1,11 +1,12 @@
 //! Rows and preview of the fzf menu (also called by fzf itself through claude-menu).
 
-use crate::index::{Session, all_sessions, find_session, fold, one_line};
+use crate::index::{Session, all_sessions, find_session, fold, one_line, session_file};
 use crate::{BOLD, GREY, NEW_ID, Paths, RESET, Window, fg, frame_rgb, local_tm, mix, now, open_windows, short_dir, WHITE};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 /// Light version of the window color, for titles and highlights.
 fn accent() -> String {
@@ -30,6 +31,33 @@ pub fn toggle_pin(paths: &Paths, id: &str) {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::write(&paths.pins, serde_json::to_vec(&list).unwrap_or_default());
+    crate::publish_windows(paths); // the tile's right-click menu says pinned or not
+}
+
+/// To the KDE trash, where Dolphin can put it back: the conversation file and the folder
+/// next to it (subagents, tool results) when there is one.
+pub fn trash(paths: &Paths, id: &str) -> bool {
+    let Some(file) = session_file(paths, id) else { return false };
+    let mut targets = vec![file.clone()];
+    let side = file.with_extension("");
+    if side.is_dir() {
+        targets.push(side);
+    }
+    let ok = Command::new("gio")
+        .arg("trash")
+        .arg("--")
+        .args(&targets)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        for ext in ["json", "txt", "norm", "lock"] {
+            let _ = fs::remove_file(paths.index.join(format!("{id}.{ext}")));
+        }
+    }
+    ok
 }
 
 fn when(t: i64) -> String {
@@ -160,7 +188,11 @@ pub fn preview(paths: &Paths, id: &str, query: &str) -> String {
         return out;
     }
     let Some(s) = find_session(paths, id) else { return String::new() };
-    let mut out = format!("{BOLD}{v}{}{RESET}\n\n", s.title);
+    let mut out = format!("{BOLD}{v}{}{RESET}\n", s.title);
+    if let Some(sub) = &s.subtitle {
+        out.push_str(&format!("{}\n", wrap(sub, width)));
+    }
+    out.push('\n');
     if pins(paths).contains(&s.id) {
         out.push_str(&format!("📌 Épinglée {GREY}(Ctrl-E pour la détacher){RESET}\n\n"));
     }

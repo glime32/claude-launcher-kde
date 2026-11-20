@@ -1,4 +1,4 @@
-# nom r,g,b  (8 couleurs au plus, une fenêtre par couleur)
+# nom r,g,b  (une fenêtre par couleur ; quand toutes sont prises, les suivantes s'appellent contour-1, contour-2… et ont un cadre en tirets et un numéro)
 bleu 59,130,246
 violet 139,92,246
 orange 217,119,87
@@ -7,3 +7,17 @@ rose 236,72,153
 cyan 6,182,212
 jaune 234,179,8
 rouge 239,68,68
+blanc 229,231,235
+marron 160,98,45
+lime 163,230,53
+fuchsia 217,70,239
+turquoise 45,212,191
+indigo 129,140,248
+ambre 245,158,11
+ciel 56,189,248
+menthe 110,231,183
+lavande 196,181,253
+corail 251,113,133
+peche 253,186,116
+framboise 225,29,72
+emeraude 16,185,129

@@ -18,18 +18,20 @@
 
 ## The windows
 
-- **One color per window** (8 colors: blue, violet, orange, green, pink, cyan, yellow, red). Tab bar, frame, cursor and the Claude Code theme all use it, and a conversation keeps its color from one session to the next. Inactive windows are dimmed. A 9th window is refused with a notification rather than reusing a color.
+- **One color per window** (22 colors). Tab bar, frame, cursor and the Claude Code theme all use it, and a conversation keeps its color from one session to the next. Inactive windows are dimmed. Once they're all taken, more windows still open (up to 50 more): they're called contour-1, contour-2…, with a bright violet dashed frame and their number at the left of the bar.
 - **The tab bar shows the conversation title** and follows it live (Claude's automatic title, or `/rename`), after a state icon: ⏳ Claude is working, ✓ your turn, ❗ Claude waits for your approval.
+- **Short titles**: when Claude Code doesn't give one, Haiku is asked for a 2–3 word title in the background, plus a subtitle shown in the menu preview. Your own titles always win.
+- **A check box** at the end of the bar (☐ → ☑) to mark a conversation; it stays checked when the window reopens. It's drawn by a small Konsole plugin.
 - **A notification when Claude is done** or needs a permission, only if you aren't already looking at that window; its "Afficher" button brings it back. With the screen locked it also goes to your phone through [ntfy](https://ntfy.sh), if a topic is set in `~/.config/claude-usage/config.json` (shared with [claude-usage-plasma](https://github.com/glime32/claude-usage-plasma), which also shows one dot per open window).
-- **One taskbar entry per window** instead of everything grouped under Konsole. Its icon is a rounded tile in the window's color with the Claude Code mascot on it, drawn on whole pixels so it stays sharp at 32 px.
-- **Back after a crash or a shutdown**: at the next login, every window that a crash, a logout or a shutdown closed reopens on the same conversation, in the same color, with its last state (Claude doesn't carry on by itself). A window you close yourself, or where you quit Claude, is forgotten.
-- **Ctrl+Z works**: the launcher stays behind Claude and resumes it, since there's no shell in the window to type `fg`.
+- **Claude windows in the middle of the taskbar**, in the "Fenêtres Claude" widget: it only shows the ones working, waiting for your approval, or done with a question. A 4-dot button opens the list of all of them, sorted by urgency, where you search by typing (title or color, ignoring accents and case). Each tile is a rounded square in the window's color with the Claude Code mascot on it, drawn on whole pixels so it stays sharp at 32 px.
+- **Back after a crash or a shutdown**: at the next login, every window that a crash, a logout or a shutdown closed reopens on the same conversation, in the same color, in its place on its desktop, with its last state and the text you hadn't sent yet (Claude doesn't carry on by itself). A window you close yourself, or where you quit Claude, is forgotten.
+- **Ctrl+Z undoes your typing** like in a text editor (Konsole key table `claude.keytab`) instead of suspending Claude. New windows open in a free quarter of the screen.
 
 Windows have no KDE title bar: move them with **Meta + drag**, resize with **Meta + right-drag**.
 
 ## Install
 
-Needs KDE Plasma 6, Konsole, fzf, Rust (`cargo`) and [Claude Code](https://claude.com/claude-code).
+Needs KDE Plasma 6, Konsole, fzf, Rust (`cargo`) and [Claude Code](https://claude.com/claude-code). For the check box: g++ and Qt 6 development files (optional).
 
 ```bash
 git clone https://github.com/glime32/claude-launcher-kde && cd claude-launcher-kde && ./install.sh
@@ -39,7 +41,7 @@ Then search **Claude Code** in the app launcher, or press Meta+C. To change the 
 
 ## How it works
 
-Everything is Rust (version 0.1 was bash and Python): a small shared library and six binaries installed in `~/.local/bin`.
+Everything is Rust (version 0.1 was bash and Python): a small shared library and eight binaries installed in `~/.local/bin`.
 
 | Binary | Role |
 |---|---|
@@ -49,6 +51,8 @@ Everything is Rust (version 0.1 was bash and Python): a small shared library and
 | `claude-hook` | Claude Code hook (passed through `--settings`, only in these windows): writes the state, keeps a synced copy on disk for the reopening, and sends notifications. It never prints anything, or Claude would add it to the conversation. |
 | `claude-focus` | Raises a window by pid (small KWin script). |
 | `claude-couleurs` | Generates, for each color, the Konsole stylesheet, the Claude Code theme (`~/.claude/themes/`), the icons, a hidden `.desktop` and a KWin rule without decoration. |
+| `claude-titre` | Asks Haiku for a short title and a subtitle for a conversation (once, in the background). |
+| `claude-editeur` | Ctrl+G editor: opens Kate, and a pasted image becomes a file in `~/claude/images/` that Claude can read. |
 
 A few KDE quirks handled on the way:
 
