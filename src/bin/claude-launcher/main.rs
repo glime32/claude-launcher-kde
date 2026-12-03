@@ -10,10 +10,10 @@ use ask::{Prompter, expand};
 use claude_launcher::index::{self, Session};
 use claude_launcher::titles;
 use claude_launcher::{
-    BLACK, BOLD, GREY, NEW_ID, Paths, RESET, Rgb, WHITE, color_taken, contour_number, detach, fg, focus, forget_window, frame_rgb, hex,
+    BLACK, BOLD, COORDINATION, DirWatch, GREY, NEW_ID, Paths, RESET, Rgb, WHITE, color_taken, contour_number, detach, fg, focus, forget_window, frame_rgb, hex,
     input_box, konsole_screen, log_line, note_kwin_spot, placed_by_kwin, publish_windows, record_draft, record_place, record_window,
     restore_place, same_position, show_check, to_free_quarter, window_of, window_place,
-    menu, mix, open_windows, short_dir, which,
+    is_coordination, menu, mix, open_windows, reserved, short_dir, which,
 };
 use serde_json::{Map, Value, json};
 use std::env;
@@ -99,7 +99,8 @@ fn update_bar(base: Option<&str>, state: Option<&str>) {
     };
     let model = if bar.model.is_empty() { String::new() } else { format!("{} │ ", bar.model) };
     let tail = if icon.is_empty() { String::new() } else { format!(" {}", icon.trim_end()) }; // state on both sides
-    let title: String = format!("{icon}{model}{}{tail}", bar.base)
+    let pin = if c.color == COORDINATION { "📌 " } else { "" };
+    let title: String = format!("{icon}{model}{pin}{}{tail}", bar.base)
         .chars()
         .map(|ch| if ch < ' ' || ch == '\x7f' { ' ' } else { ch })
         .take(110)
@@ -253,6 +254,7 @@ fn claude_cmd(extra: &[&str]) -> Vec<String> {
             "PostToolUse": h("travail", Some("*")),
             "Stop": h("fini", None),
             "Notification": h("attente", None),
+            "PermissionRequest": h("attente", None),
         });
     }
     // claude-relais (~/claude-tel) lets the phone type in the window and read its screen, even locked
@@ -466,13 +468,26 @@ fn watch_title(w: Watch) {
     let mut has_short = false;
     let (mut bus, mut draft) = (None, None);
     let (mut parked, mut claude_file) = (None::<String>, None);
+    // the state is shown as soon as claude-hook writes it, the rest once a second
+    let wake = DirWatch::new(&c.paths.run, &format!("{}.etat", c.color));
+    let mut next = Instant::now() + Duration::from_secs(1);
     loop {
-        sleep(Duration::from_secs(1));
-        tick += 1;
+        let left = next.saturating_duration_since(Instant::now());
+        match &wake {
+            Some(w) => {
+                w.wait(left);
+            }
+            None => sleep(left),
+        }
         let state = fs::read_to_string(&state_file).map(|s| s.trim().to_string()).unwrap_or_default();
         if state != BAR.lock().unwrap().state {
             update_bar(None, Some(&state));
         }
+        if Instant::now() < next {
+            continue;
+        }
+        next = Instant::now() + Duration::from_secs(1);
+        tick += 1;
         let model = fs::read_to_string(&model_file).map(|s| s.trim().to_string()).unwrap_or_default();
         if model != BAR.lock().unwrap().model {
             BAR.lock().unwrap().model = model;
@@ -545,6 +560,12 @@ fn watch_title(w: Watch) {
 fn launch(cwd: &Path, args: Vec<String>, watch: Watch) -> ! {
     let _ = env::set_current_dir(cwd);
     log(&format!("lancement dans {} : {:?}", cwd.display(), &args[1..]));
+    if ctx().color == COORDINATION {
+        let n = index::number_coordinations(&ctx().paths, &watch.id);
+        if n > 0 {
+            log(&format!("{n} anciennes coordinations numérotées"));
+        }
+    }
     // SAFETY: no other thread is running at this point
     unsafe {
         env::set_var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
@@ -701,6 +722,20 @@ fn new_session(title: Option<String>, folder: Option<PathBuf>) -> ! {
         }
         None => ask_dir(&mut p, &menu::recent_dirs(&c.paths)),
     };
+    if is_coordination(&title) && c.color != COORDINATION && !color_taken(&c.paths, COORDINATION) {
+        log("nouvelle coordination : ouverte dans sa couleur");
+        let mut cmd = Command::new(c.paths.bin.join("claude-window"));
+        cmd.args(["--couleur", COORDINATION, "--dossier"]).arg(&cwd).env("CLAUDE_NEW_TITLE", &title);
+        if let Some(m) = FIRST_MESSAGE.get() {
+            cmd.env("CLAUDE_NEW_MESSAGE", m);
+        }
+        if let Some(place) = window_of(unsafe { libc::getppid() } as u32).and_then(|w| window_place(&w)) {
+            cmd.env("CLAUDE_REPRISE_PLACE", place.to_string());
+        }
+        let _ = detach(&mut cmd).spawn();
+        leave();
+        exit(0);
+    }
     let sid = uuid4(); // known in advance, so the title of the conversation can be followed
     let shown = if title.is_empty() { "Nouvelle conversation".to_string() } else { title.clone() };
     update_bar(Some(&shown), None);
@@ -725,19 +760,34 @@ fn new_session(title: Option<String>, folder: Option<PathBuf>) -> ! {
     launch(&cwd, cmd, watch)
 }
 
+/// Color the conversation should be shown in, when it isn't this window's: the coordination
+/// color for the coordination, an ordinary one for anything else shown in it, else its usual
+/// color. None when it can stay here.
+fn better_color(s: &Session) -> Option<String> {
+    let c = ctx();
+    if is_coordination(&s.title) {
+        return (c.color != COORDINATION && !color_taken(&c.paths, COORDINATION)).then(|| COORDINATION.to_string());
+    }
+    if c.color == COORDINATION {
+        return Some(color_of(&s.id).filter(|p| !reserved(p) && !color_taken(&c.paths, p)).unwrap_or_default());
+    }
+    color_of(&s.id).filter(|p| *p != c.color && !reserved(p) && !color_taken(&c.paths, p))
+}
+
 fn resume(s: Session, move_to_own_color: bool) {
     let c = ctx();
     if move_to_own_color
         && !c.color.is_empty()
-        && let Some(pref) = color_of(&s.id)
-        && pref != c.color
-        && !color_taken(&c.paths, &pref)
+        && let Some(pref) = better_color(&s)
     {
-        // its usual color is free: reopen it in a window of that color, at this one's place,
-        // and this one closes
-        log(&format!("reprise de {} dans une fenêtre {pref} (couleur habituelle)", s.id));
+        // reopen it in a window of that color (empty: the first free one), at this one's
+        // place, and this one closes
+        log(&format!("reprise de {} dans une fenêtre {} (couleur habituelle)", s.id, if pref.is_empty() { "libre" } else { &pref }));
         let mut cmd = Command::new(c.paths.bin.join("claude-window"));
-        cmd.args(["--couleur", &pref, "--reprendre", &s.id]);
+        if !pref.is_empty() {
+            cmd.args(["--couleur", &pref]);
+        }
+        cmd.args(["--reprendre", &s.id]);
         if let Some(place) = window_of(unsafe { libc::getppid() } as u32).and_then(|w| window_place(&w)) {
             cmd.env("CLAUDE_REPRISE_PLACE", place.to_string());
         }
@@ -844,7 +894,10 @@ fn run() {
     }
     update_bar(Some("Claude Code"), Some(""));
     // conversations still without a short title get one, in the background
-    let _ = detach(Command::new(c.paths.bin.join("claude-titre")).arg("--tout")).spawn();
+    // reaped by a thread: the launcher lives as long as the window, it would keep a zombie
+    if let Ok(mut titre) = detach(Command::new(c.paths.bin.join("claude-titre")).arg("--tout")).spawn() {
+        std::thread::spawn(move || titre.wait());
+    }
     let direct = env::var("CLAUDE_RESUME_SID").unwrap_or_default();
     let folder = env::var_os("CLAUDE_NEW_DIR").map(PathBuf::from).filter(|d| d.is_dir());
     // a new conversation asked from the phone: its title and first message (claude-tel)

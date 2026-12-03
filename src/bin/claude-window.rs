@@ -6,11 +6,18 @@
 //!   claude-window --reprendre ID   open conversation ID directly, without the menu
 //!   claude-window --dossier DIR    new conversation in DIR, without the menu (asks its title)
 //!   claude-window --reprise        at login: reopen every window a crash or a shutdown closed
+//!   claude-window --coordination   the coordination window to the front, or reopened in its color
+//!                                  (the « Coordination » conversation started last)
+//!   claude-window --derniere-coordination   prints that conversation
+//!   claude-window --numeroter-coordinations [--essai]   numbers the older ones (--essai: only shows)
 //!
 //! The color is reserved in $XDG_RUNTIME_DIR/claude-couleurs/<color> (our pid, which
 //! becomes Konsole's through exec).
 
-use claude_launcher::{Paths, color_taken, detach, forget_window, hex, index, log_line, palette, recorded_windows, which};
+use claude_launcher::{
+    COORDINATION, Paths, color_taken, detach, focus, forget_window, hex, index, is_coordination, log_line, palette,
+    read_trim, recorded_windows, reserved, which,
+};
 use std::env;
 use std::fs::{self, File};
 use std::io;
@@ -45,16 +52,40 @@ fn copy_binary(src: &Path, dest: &Path) -> io::Result<()> {
     fs::rename(&tmp, dest)
 }
 
+/// 25 conversations resumed in the same second left every window empty for a long time
+/// (OP1a, 2/12): three at a time, the coordination and the busy ones first.
+const REPRISE_PAR: usize = 3;
+const REPRISE_PAUSE: Duration = Duration::from_secs(4);
+
 fn reopen(paths: &Paths) {
     let Ok(me) = env::current_exe() else { return };
+    let mut todo = Vec::new();
     for w in recorded_windows(paths) {
         if color_taken(paths, &w.color) {
             continue; // still open
         }
-        forget_window(paths, &w.color);
         if index::session_file(paths, &w.session).is_none() {
+            forget_window(paths, &w.color);
             continue; // conversation never started or deleted
         }
+        todo.push(w);
+    }
+    todo.sort_by_key(|w| {
+        let state = match w.state.as_str() {
+            "travail" => 0,
+            "attente" => 1,
+            _ => 2,
+        };
+        (w.color != COORDINATION, state)
+    });
+    for (i, w) in todo.iter().enumerate() {
+        if i > 0 && i % REPRISE_PAR == 0 {
+            sleep(REPRISE_PAUSE);
+        }
+        if color_taken(paths, &w.color) {
+            continue; // opened by hand during the pauses
+        }
+        forget_window(paths, &w.color);
         log_line(paths, &format!("reprise après coupure : {} ({}, {})", w.session, w.color, w.state));
         let mut cmd = Command::new(&me);
         cmd.args(["--couleur", &w.color, "--reprendre", &w.session]).env("CLAUDE_REPRISE_ETAT", &w.state);
@@ -66,6 +97,17 @@ fn reopen(paths: &Paths) {
         }
         let _ = detach(&mut cmd).spawn();
     }
+}
+
+/// The coordination hands over to a new conversation now and then: the last one started
+/// titled « Coordination » is the right one (the launcher numbers the older ones). Not the
+/// last modified: an old one reopened by mistake would become it.
+fn latest_coordination(paths: &Paths) -> Option<String> {
+    index::all_sessions(paths)
+        .into_iter()
+        .filter(|s| is_coordination(&s.title))
+        .max_by_key(|s| index::started(&s.file))
+        .map(|s| s.id)
 }
 
 fn main() {
@@ -85,12 +127,47 @@ fn main() {
                 reopen(&paths);
                 exit(0);
             }
+            "--numeroter-coordinations" => {
+                // the one running is the one in the coordination's color, else the last started
+                let current = read_trim(paths.run_file(COORDINATION, ".session"))
+                    .filter(|_| color_taken(&paths, COORDINATION))
+                    .or_else(|| latest_coordination(&paths))
+                    .unwrap_or_default();
+                if value.as_deref() == Some("--essai") {
+                    for (id, now, name) in index::coordination_names(&paths, &current) {
+                        println!("{}  {now:?} → {name:?}", &id[..8.min(id.len())]);
+                    }
+                } else {
+                    println!("{} renommées", index::number_coordinations(&paths, &current));
+                }
+                exit(0);
+            }
+            "--derniere-coordination" => {
+                println!("{}", latest_coordination(&paths).unwrap_or_default());
+                exit(0);
+            }
+            "--coordination" => {
+                if color_taken(&paths, COORDINATION) {
+                    let pid = read_trim(paths.run_file(COORDINATION, "")).unwrap_or_default();
+                    exit(if focus(&paths, &pid) { 0 } else { 1 });
+                }
+                wanted = Some(COORDINATION.to_string());
+                resume = latest_coordination(&paths);
+                i += 1;
+                continue;
+            }
             _ => {
                 i += 1;
                 continue;
             }
         }
         i += 2;
+    }
+
+    let coordination = env::var("CLAUDE_NEW_TITLE").is_ok_and(|t| is_coordination(&t))
+        || resume.as_ref().and_then(|id| index::find_session(&paths, id)).is_some_and(|s| is_coordination(&s.title));
+    if coordination && !color_taken(&paths, COORDINATION) {
+        wanted = Some(COORDINATION.to_string());
     }
 
     let lock = File::create(paths.run.join(".verrou")).ok();
@@ -103,9 +180,10 @@ fn main() {
     let colors = palette(&paths);
     let free = |name: &String| !color_taken(&paths, name);
     let pick = wanted
+        .filter(|w| w == COORDINATION || !reserved(w))
         .and_then(|w| colors.iter().find(|(n, _)| *n == w))
         .filter(|(n, _)| free(n))
-        .or_else(|| colors.iter().find(|(n, _)| free(n)));
+        .or_else(|| colors.iter().find(|(n, _)| !reserved(n) && free(n)));
     let Some((name, rgb)) = pick.cloned() else {
         drop(lock);
         let _ = Command::new("notify-send")

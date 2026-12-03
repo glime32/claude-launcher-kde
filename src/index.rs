@@ -322,3 +322,59 @@ pub fn rename(paths: &Paths, id: &str, name: &str, open: bool) -> bool {
 pub fn find_session(paths: &Paths, id: &str) -> Option<Session> {
     load_session(paths, &session_file(paths, id)?)
 }
+
+/// When the conversation began: the first timestamp of its file (2026-11-24T14:29:21.471Z).
+pub fn started(file: &Path) -> String {
+    let mut head = vec![0u8; 65536];
+    let n = File::open(file).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    let head = String::from_utf8_lossy(&head[..n]);
+    head.split("\"timestamp\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("").to_string()
+}
+
+/// « Coordination 3 (24/11 23 h) »: an old coordination, numbered by the launcher.
+fn old_coordination(title: &str) -> bool {
+    title.strip_prefix("Coordination ").is_some_and(|rest| {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(" (")
+    })
+}
+
+/// « 24/11 23 h » in local time, from a timestamp written by Claude.
+fn day_hour(stamp: &str) -> String {
+    let num = |a: usize, b: usize| stamp.get(a..b).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday) = (num(0, 4) - 1900, num(5, 7) - 1, num(8, 10));
+    (tm.tm_hour, tm.tm_min, tm.tm_sec) = (num(11, 13), num(14, 16), num(17, 19));
+    let local = crate::local_tm(unsafe { libc::timegm(&mut tm) });
+    format!("{:02}/{:02} {} h", local.tm_mday, local.tm_mon + 1, local.tm_hour)
+}
+
+/// The coordination hands over to a new conversation now and then. Only the one running
+/// (`current`) keeps the plain title « Coordination »; the others are numbered in the order
+/// they began, « Coordination 1 (24/11 15 h) »…, so the menu can't mix them up.
+/// The plan: (id, title now, title it should have), oldest first.
+pub fn coordination_names(paths: &Paths, current: &str) -> Vec<(String, String, String)> {
+    let mut all: Vec<(String, Session)> = all_sessions(paths)
+        .into_iter()
+        .filter(|s| crate::is_coordination(&s.title) || old_coordination(&s.title))
+        .map(|s| (started(&s.file), s))
+        .filter(|(start, _)| !start.is_empty())
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all.into_iter()
+        .enumerate()
+        .map(|(n, (start, s))| {
+            let name = if s.id == current { s.title.clone() } else { format!("Coordination {} ({})", n + 1, day_hour(&start)) };
+            (s.id, s.title, name)
+        })
+        .collect()
+}
+
+/// Returns how many were renamed.
+pub fn number_coordinations(paths: &Paths, current: &str) -> usize {
+    let open = crate::open_windows(paths);
+    coordination_names(paths, current)
+        .into_iter()
+        .filter(|(id, now, name)| now != name && rename(paths, id, name, open.contains_key(id)))
+        .count()
+}

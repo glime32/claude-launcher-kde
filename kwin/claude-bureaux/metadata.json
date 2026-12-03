@@ -1,0 +1,14 @@
+{
+    "KPlugin": {
+        "Id": "claude-bureaux",
+        "Name": "Bureaux et fenêtres Claude",
+        "Description": "Renumérote les bureaux virtuels selon leur place ; Meta+Maj+Q range les fenêtres Claude du bureau dans les coins libres ; envoie au widget org.glime.bureaux la place des fenêtres et le nombre de Claude par bureau.",
+        "Authors": [{ "Name": "glime" }],
+        "License": "GPL",
+        "Version": "1.2",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js",
+    "KPackageStructure": "KWin/Script"
+}

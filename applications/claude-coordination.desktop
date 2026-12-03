@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Claude coordination
+Comment=Amène la fenêtre de coordination devant, ou la rouvre dans sa couleur
+Exec=/home/glime/.local/bin/claude-window --coordination
+Icon=/home/glime/.local/share/icons/claude-code-coordination-tuile.png
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+X-KDE-Shortcuts=Meta+Shift+C

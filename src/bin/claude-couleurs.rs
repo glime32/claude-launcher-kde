@@ -10,7 +10,7 @@
 //! window opened once every color is taken gets a dashed frame and its number on its
 //! tile.
 
-use claude_launcher::{BLACK, CONTOUR, Paths, Rgb, WHITE, contour_number, hex, mix, palette, var_dir};
+use claude_launcher::{BLACK, CONTOUR, COORDINATION, Paths, Rgb, WHITE, contour_number, hex, mix, palette, var_dir};
 use serde_json::json;
 use std::fs;
 use std::process::{Command, Stdio};
@@ -32,8 +32,10 @@ const DEFAULT_COLORS: [(&str, Rgb); 14] = [
     ("indigo", (129, 140, 248)),
 ];
 
-/// Frame width in logical pixels (×1.6 on this screen ≈ 3 px).
+/// Frame width in logical pixels (×1.6 on this screen ≈ 3 px); twice as wide around the
+/// coordination window.
 const FRAME_PX: u32 = 2;
+const COORDINATION_FRAME_PX: u32 = 4;
 
 const CONTOURS: u32 = 50;
 const CONTOUR_RGB: Rgb = (168, 85, 247);
@@ -270,16 +272,28 @@ fn tile_png(c: Rgb) -> Vec<u8> {
 }
 
 fn tile_svg(c: Rgb) -> String {
+    tile_svg_with(c, TILE_INK, "")
+}
+
+/// White pushpin stuck in the top right corner of the coordination tile.
+fn pin_svg(ink: Rgb) -> String {
+    format!(
+        r##"<g transform="translate(188,74) rotate(35) scale(1.35)" stroke="{0}" stroke-width="5" stroke-linejoin="round"><line x1="0" y1="2" x2="0" y2="44" stroke="#e5e7eb" stroke-width="6" stroke-linecap="round"/><rect x="-24" y="-50" width="48" height="16" rx="7" fill="#fff"/><path d="M-13,-34 L13,-34 L17,-8 L-17,-8 Z" fill="#fff"/><rect x="-30" y="-10" width="60" height="13" rx="6" fill="#fff"/></g>"##,
+        hex(ink)
+    )
+}
+
+fn tile_svg_with(c: Rgb, ink: Rgb, extra: &str) -> String {
     let size = ICON_PX as f64 - 2.0 * TILE_MARGIN;
     let rects: String = tile_rects()
         .iter()
         .map(|(x, y, w, h)| format!(r#"<rect x="{x:.3}" y="{y:.3}" width="{w:.3}" height="{h:.3}"/>"#))
         .collect();
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {ICON_PX} {ICON_PX}"><rect x="{TILE_MARGIN}" y="{TILE_MARGIN}" width="{size}" height="{size}" rx="{TILE_RADIUS}" fill="{}"/><g fill="{}" shape-rendering="crispEdges">{rects}</g></svg>
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {ICON_PX} {ICON_PX}"><rect x="{TILE_MARGIN}" y="{TILE_MARGIN}" width="{size}" height="{size}" rx="{TILE_RADIUS}" fill="{}"/><g fill="{}" shape-rendering="crispEdges">{rects}</g>{extra}</svg>
 "##,
         hex(c),
-        hex(TILE_INK)
+        hex(ink)
     )
 }
 
@@ -358,7 +372,7 @@ fn main() {
             .replace("{name}", name)
             .replace("{a}", &hex(*c))
             .replace("{i}", &hex(inactive))
-            .replace("{px}", &FRAME_PX.to_string())
+            .replace("{px}", &(if name == COORDINATION { COORDINATION_FRAME_PX } else { FRAME_PX }).to_string())
             .replace("{trait}", if number.is_some() { "dashed" } else { "solid" });
         write(&paths.conf.join(format!("style-{name}.qss")), style);
 
@@ -394,6 +408,18 @@ fn main() {
 
         let icon = paths.icons.join(format!("claude-code-{name}-tuile.png"));
         match number {
+            // the tile in Alt+Tab too, for its pin
+            None if name == COORDINATION => {
+                let svg = tile_svg_with(*c, BLACK, &pin_svg(BLACK));
+                for file in [format!("claude-code-{name}"), format!("claude-code-{name}-tuile")] {
+                    let path = paths.icons.join(format!("{file}.svg"));
+                    write(&path, &svg);
+                    let png = paths.icons.join(format!("{file}.png"));
+                    if !svg_to_png(&path, &png) {
+                        write(&png, tile_png(*c));
+                    }
+                }
+            }
             // the number tile in Alt+Tab too: the same character for every contour says nothing
             Some(n) => {
                 for file in [format!("claude-code-{name}"), format!("claude-code-{name}-tuile")] {
