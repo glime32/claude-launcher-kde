@@ -37,7 +37,7 @@ fi
 # le widget qui montre les fenêtres Claude au milieu de la barre (elles n'ont plus d'entrée à elles)
 widget=$(mktemp -d)
 cp -r "$here/plasmoid/org.glime.claudefenetres" "$widget/"
-sed -i "s|/home/glime/.local/bin|$bin|" "$widget/org.glime.claudefenetres/contents/ui/main.qml"
+sed -i "s|/home/glime/.local/bin|$bin|g; s|/home/glime|$HOME|g" "$widget/org.glime.claudefenetres/contents/ui/main.qml"
 kpackagetool6 -t Plasma/Applet -u "$widget/org.glime.claudefenetres" >/dev/null 2>&1 ||
   kpackagetool6 -t Plasma/Applet -i "$widget/org.glime.claudefenetres" >/dev/null
 rm -rf "$widget"

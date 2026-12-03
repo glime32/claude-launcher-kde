@@ -20,9 +20,18 @@ PlasmoidItem {
     readonly property string focusTool: "/home/glime/.local/bin/claude-focus"
     property var windows: []
     property string lastText: ""
-    // only what needs you stays in the panel; every window is in the menu of the dotted button
-    readonly property var shown: windows.filter(w => w.etat === "attente" || w.etat === "travail"
-                                                     || (w.etat === "fini" && (w.question || asking[w.couleur])))
+    // only what needs you stays in the panel, and the coordination, always first; every window
+    // is in the menu of the dotted button
+    // closed, the coordination keeps its place, faded: a click reopens the last one (CZ1a)
+    readonly property var closedCoordination: ({
+        couleur: "coordination", ferme: true, pid: "", etat: "", titre: "Coordination",
+        icone: "/home/glime/.local/share/icons/claude-code-coordination-tuile.png"
+    })
+    readonly property var shown: (windows.some(w => w.couleur === "coordination")
+                                  ? windows.filter(w => w.couleur === "coordination") : [closedCoordination])
+        .concat(windows.filter(w => w.couleur !== "coordination"
+                                    && (w.etat === "attente" || w.etat === "travail"
+                                        || (w.etat === "fini" && (w.question || asking[w.couleur])))))
     // finished on a question: <color>.question, written by claude-hook (read here too, since an
     // older launcher rewrites fenetres.json without the « question » field)
     property var asking: ({})
@@ -85,10 +94,12 @@ PlasmoidItem {
         lastStates = states
     }
 
-    // waiting for you, then finished since the menu was last opened, then working, then the rest;
+    // the coordination, then waiting for you, then finished since the menu was last opened, then
+    // working, then the rest;
     // the panel's order inside each group
     function ordered() {
-        const rank = w => w.etat === "attente" ? 0
+        const rank = w => w.couleur === "coordination" ? -1
+                        : w.etat === "attente" ? 0
                         : w.etat === "fini" && (finishedAt[w.pid] || 0) > menuOpenedAt ? 1
                         : w.etat === "travail" ? 2
                         : w.etat === "fini" ? 3
@@ -197,6 +208,35 @@ PlasmoidItem {
         running: true
         triggeredOnStart: true
         onTriggered: root.read()
+    }
+
+    // claude-hook --attendre returns as soon as fenetres.json changes: a window that starts
+    // waiting for you shows at once, the timer above is only a fallback
+    P5Support.DataSource {
+        id: watcher
+        engine: "executable"
+        property int round: 0
+        property real since: 0
+        function next() {
+            round += 1
+            since = Date.now()
+            connectSource("/home/glime/.local/bin/claude-hook --attendre " + round)
+        }
+        onNewData: source => {
+            disconnectSource(source)
+            root.read()
+            if (Date.now() - since < 1000)
+                retry.start()
+            else
+                next()
+        }
+        Component.onCompleted: next()
+    }
+
+    Timer {
+        id: retry
+        interval: 5000
+        onTriggered: watcher.next()
     }
 
     P5Support.DataSource {
@@ -445,6 +485,46 @@ PlasmoidItem {
         // empty space on both sides of the group, no line
         Item { implicitWidth: root.windows.length ? Kirigami.Units.gridUnit : 0 }
 
+        // four dots in a square: the menu of every Claude window
+        Item {
+            id: dots
+            Layout.fillHeight: true
+            Layout.preferredWidth: height
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: Math.round(parent.height * 0.12)
+                radius: Math.round(width * 0.2)
+                color: dotsArea.containsMouse || list.visible ? Qt.rgba(1, 1, 1, 0.12) : "transparent"
+            }
+            Grid {
+                anchors.centerIn: parent
+                columns: 2
+                spacing: Math.round(dots.height * 0.16)
+                Repeater {
+                    model: 4
+                    Rectangle {
+                        width: Math.max(3, Math.round(dots.height * 0.15))
+                        height: width
+                        radius: width / 2
+                        color: Kirigami.Theme.textColor
+                    }
+                }
+            }
+            PlasmaCore.ToolTipArea {
+                anchors.fill: parent
+                mainText: "Toutes les fenêtres Claude"
+                subText: root.windows.length + " ouvertes"
+                active: !list.visible
+            }
+            MouseArea {
+                id: dotsArea
+                anchors.fill: parent
+                hoverEnabled: true
+                onClicked: root.openList(dots)
+            }
+        }
+
         Repeater {
             model: root.shown
 
@@ -458,6 +538,7 @@ PlasmoidItem {
                     anchors.fill: parent
                     anchors.margins: Math.round(tile.height * 0.12)
                     source: tile.modelData.icone
+                    opacity: tile.modelData.ferme ? 0.4 : 1
                 }
 
                 // state: a colored badge with its sign, in the corner
@@ -509,7 +590,7 @@ PlasmoidItem {
                     anchors.fill: parent
                     textFormat: Text.StyledText
                     mainText: root.escaped(tile.modelData.titre)
-                    subText: root.nameLine(tile.modelData)
+                    subText: tile.modelData.ferme ? "Fermée · un clic rouvre la dernière" : root.nameLine(tile.modelData)
                 }
 
                 MouseArea {
@@ -520,7 +601,10 @@ PlasmoidItem {
                     onEntered: tip.showToolTip()
                     onExited: tip.hideImmediately()
                     onClicked: mouse => {
-                        if (mouse.button === Qt.RightButton) {
+                        if (tile.modelData.ferme) {
+                            tip.hideImmediately()
+                            exec.connectSource("/home/glime/.local/bin/claude-window --coordination")
+                        } else if (mouse.button === Qt.RightButton) {
                             tip.hideImmediately()
                             root.openMenu(tile, tile.modelData)
                         } else {
@@ -528,46 +612,6 @@ PlasmoidItem {
                         }
                     }
                 }
-            }
-        }
-
-        // four dots in a square: the menu of every Claude window
-        Item {
-            id: dots
-            Layout.fillHeight: true
-            Layout.preferredWidth: height
-
-            Rectangle {
-                anchors.fill: parent
-                anchors.margins: Math.round(parent.height * 0.12)
-                radius: Math.round(width * 0.2)
-                color: dotsArea.containsMouse || list.visible ? Qt.rgba(1, 1, 1, 0.12) : "transparent"
-            }
-            Grid {
-                anchors.centerIn: parent
-                columns: 2
-                spacing: Math.round(dots.height * 0.16)
-                Repeater {
-                    model: 4
-                    Rectangle {
-                        width: Math.max(3, Math.round(dots.height * 0.15))
-                        height: width
-                        radius: width / 2
-                        color: Kirigami.Theme.textColor
-                    }
-                }
-            }
-            PlasmaCore.ToolTipArea {
-                anchors.fill: parent
-                mainText: "Toutes les fenêtres Claude"
-                subText: root.windows.length + " ouvertes"
-                active: !list.visible
-            }
-            MouseArea {
-                id: dotsArea
-                anchors.fill: parent
-                hoverEnabled: true
-                onClicked: root.openList(dots)
             }
         }
 

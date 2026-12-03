@@ -110,6 +110,21 @@ pub fn contour_number(name: &str) -> Option<u32> {
     name.strip_prefix(CONTOUR)?.parse().ok().filter(|n| *n > 0)
 }
 
+/// The coordination window has its own color, handed out to nobody else; rouge and
+/// framboise look too much like it, so no new window gets them either (user's choice, 24/11).
+pub const COORDINATION: &str = "coordination";
+const LOOKALIKES: [&str; 2] = ["rouge", "framboise"];
+
+/// A window given this title takes the coordination color.
+pub fn is_coordination(title: &str) -> bool {
+    title.trim() == "Coordination"
+}
+
+/// Colors never given to an ordinary window.
+pub fn reserved(color: &str) -> bool {
+    color == COORDINATION || LOOKALIKES.contains(&color)
+}
+
 /// Color of the current window, set by claude-window (violet outside of one).
 pub fn frame_rgb() -> Rgb {
     env::var("CLAUDE_FRAME_RGB").ok().and_then(|s| parse_rgb(&s)).unwrap_or((139, 92, 246))
@@ -670,5 +685,58 @@ mod tests {
         assert_eq!(input_box(&format!("{rule}\n❯ \n{rule}\n")).as_deref(), Some(""));
         assert_eq!(input_box(&format!("{rule}\n❯ 1. Yes\n  2. No\n{rule}\n")), None);
         assert_eq!(input_box("rien à voir\n"), None);
+    }
+}
+
+/// Waits for a file of a directory to be written (closed after writing, or renamed into
+/// it), without polling. Several windows share the directory: other names are ignored.
+pub struct DirWatch {
+    fd: std::os::fd::OwnedFd,
+    name: Vec<u8>,
+}
+
+impl DirWatch {
+    pub fn new(dir: &Path, name: &str) -> Option<DirWatch> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
+        (unsafe { libc::inotify_add_watch(raw, path.as_ptr(), mask) } >= 0).then(|| DirWatch { fd, name: name.as_bytes().to_vec() })
+    }
+
+    /// True as soon as the file is written, false after `limit`.
+    pub fn wait(&self, limit: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let end = std::time::Instant::now() + limit;
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if left.is_zero() || unsafe { libc::poll(&mut p, 1, left.as_millis().max(1) as i32) } <= 0 {
+                return false;
+            }
+            let mut hit = false;
+            loop {
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let mut at = 0;
+                while at + 16 <= n as usize {
+                    let len = u32::from_ne_bytes(buf[at + 12..at + 16].try_into().unwrap()) as usize;
+                    let name = &buf[at + 16..(at + 16 + len).min(n as usize)];
+                    hit |= name.split(|&b| b == 0).next() == Some(&self.name[..]);
+                    at += 16 + len;
+                }
+            }
+            if hit {
+                return true;
+            }
+        }
     }
 }

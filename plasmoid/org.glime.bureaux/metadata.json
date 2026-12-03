@@ -1,0 +1,14 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [{ "Name": "glime" }],
+        "Category": "Windows and Tasks",
+        "Description": "Les bureaux virtuels comme le sélecteur de KDE, avec le nombre de fenêtres Claude de chacun",
+        "Icon": "user-desktop",
+        "Id": "org.glime.bureaux",
+        "License": "GPL-2.0-or-later",
+        "Name": "Bureaux et Claude",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
