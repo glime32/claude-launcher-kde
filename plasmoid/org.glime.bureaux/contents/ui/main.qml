@@ -108,7 +108,7 @@ PlasmoidItem {
                         anchors.top: parent.top
                         anchors.rightMargin: -1
                         anchors.topMargin: -1
-                        color: "#61008a"
+                        color: "#3A3A3E"
                         border.color: "black"
                         border.width: Math.max(1, Math.round(width / 14))
 

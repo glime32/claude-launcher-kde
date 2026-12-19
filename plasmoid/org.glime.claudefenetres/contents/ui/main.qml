@@ -572,7 +572,7 @@ PlasmoidItem {
                     anchors.right: parent.right
                     anchors.top: parent.top
                     color: "black"
-                    border.color: "#61008a"
+                    border.color: "#3A3A3E"
                     border.width: Math.max(1, Math.round(width / 9))
 
                     Text {
@@ -580,7 +580,7 @@ PlasmoidItem {
                         text: "✓"
                         font.pixelSize: Math.round(parent.width * 0.78)
                         font.bold: true
-                        color: "#61008a"
+                        color: "#3A3A3E"
                     }
                 }
 
