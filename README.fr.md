@@ -31,6 +31,8 @@ Les fenêtres n'ont pas de barre de titre KDE : déplace-les avec **Meta + gliss
 
 ## Installation
 
+**Télécharger :** [dernière version](https://github.com/glime32/claude-launcher-kde/releases/latest), déjà compilé pour Linux x86-64.
+
 Il faut KDE Plasma 6, Konsole, fzf, Rust (`cargo`) et [Claude Code](https://claude.com/claude-code). Pour la case à cocher : g++ et Qt 6 de développement (facultatif).
 
 ```bash

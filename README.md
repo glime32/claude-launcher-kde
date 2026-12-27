@@ -31,6 +31,8 @@ Windows have no KDE title bar: move them with **Meta + drag**, resize with **Met
 
 ## Install
 
+**Download:** [latest release](https://github.com/glime32/claude-launcher-kde/releases/latest), built for Linux x86-64.
+
 Needs KDE Plasma 6, Konsole, fzf, Rust (`cargo`) and [Claude Code](https://claude.com/claude-code). For the check box: g++ and Qt 6 development files (optional).
 
 ```bash
