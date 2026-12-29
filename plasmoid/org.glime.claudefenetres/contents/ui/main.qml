@@ -3,6 +3,7 @@
 // file the Claude windows rewrite whenever something changes (claude-launcher, claude-hook).
 
 import QtQuick
+import QtCore
 import QtQml
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -16,7 +17,8 @@ PlasmoidItem {
     id: root
     preferredRepresentation: fullRepresentation
 
-    readonly property string stateFile: "file:///run/user/1000/claude-couleurs/fenetres.json"
+    readonly property string stateDir: StandardPaths.writableLocation(StandardPaths.RuntimeLocation) + "/claude-couleurs/"
+    readonly property string stateFile: stateDir + "fenetres.json"
     readonly property string focusTool: "/home/glime/.local/bin/claude-focus"
     property var windows: []
     property string lastText: ""
@@ -52,7 +54,7 @@ PlasmoidItem {
                     asking = a
                 }
             }
-            xhr.open("GET", "file:///run/user/1000/claude-couleurs/" + name + ".question")
+            xhr.open("GET", stateDir + name + ".question")
             xhr.send()
         }
     }
